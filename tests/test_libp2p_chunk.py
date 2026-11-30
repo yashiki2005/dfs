@@ -1137,5 +1137,98 @@ class TestLibp2pStreamClosing(unittest.TestCase):
         trio.run(_run)
 
 
+class TestLibp2pNoiseAndAddrFiltering(unittest.TestCase):
+    def setUp(self) -> None:
+        if not is_libp2p_available():
+            self.skipTest("libp2p is not installed")
+
+    def test_unspecified_addrs_filtered_from_split_and_effective_addrs(self) -> None:
+        from unittest.mock import patch
+        from dfs.libp2p_chunk import Libp2pHostManager, _split_p2p_addrs
+
+        direct, relay = _split_p2p_addrs(
+            [
+                "/ip4/0.0.0.0/tcp/40157/p2p/12D3KooWTest",
+                "/ip6/::/tcp/57268/p2p/12D3KooWTest",
+                "/ip4/203.0.113.10/udp/4001/quic-v1/p2p/12D3KooWTest",
+                "/ip4/203.0.113.1/tcp/4001/p2p/12D3KooWRelay/p2p-circuit/p2p/12D3KooWTest",
+            ]
+        )
+        self.assertEqual(direct, ["/ip4/203.0.113.10/udp/4001/quic-v1/p2p/12D3KooWTest"])
+        self.assertEqual(
+            relay,
+            ["/ip4/203.0.113.1/tcp/4001/p2p/12D3KooWRelay/p2p-circuit/p2p/12D3KooWTest"],
+        )
+
+        mgr = Libp2pHostManager(enable_dht=False)
+        mgr.addrs = ["/ip4/0.0.0.0/tcp/40157", "/ip6/::/tcp/57268"]
+        with (
+            patch("dfs.libp2p_chunk._local_non_loopback_ipv4s", return_value=[]),
+            patch("dfs.libp2p_chunk._local_non_loopback_ipv6s", return_value=[]),
+        ):
+            self.assertEqual(mgr.effective_addrs(), [])
+
+    def test_noise_filter_suppresses_benign_libp2p_spam(self) -> None:
+        import logging
+        from dfs.libp2p_chunk import _Libp2pNoiseFilter
+
+        flt = _Libp2pNoiseFilter()
+        make_rec = lambda msg: logging.LogRecord("libp2p", logging.WARNING, "", 0, msg, (), None)
+        self.assertFalse(
+            flt.filter(
+                make_rec(
+                    "Failed to open stream to 12D3KooWTest: No known addresses to peer 12D3KooWTest"
+                )
+            )
+        )
+        self.assertFalse(flt.filter(make_rec("Error reading from hop stream from 12D3KooWTest: ")))
+        self.assertFalse(
+            flt.filter(make_rec("Failed to open TCP stream: all attempts to connect to 0.0.0.0:40157 failed"))
+        )
+        self.assertTrue(flt.filter(make_rec("Unexpected fatal host error")))
+
+    def test_bootstrap_from_peers_skips_dht_for_non_hub_seeder(self) -> None:
+        from unittest.mock import patch
+
+        hub_mgr = Libp2pHostManager(
+            listen=["/ip4/127.0.0.1/udp/0/quic-v1"],
+            enable_dht=True,
+            dht_mode="server",
+        ).start()
+        self.addCleanup(hub_mgr.close)
+
+        seeder_mgr = Libp2pHostManager(
+            listen=["/ip4/127.0.0.1/udp/0/quic-v1"],
+            enable_dht=False,
+        ).start()
+        self.addCleanup(seeder_mgr.close)
+
+        calls: list[tuple[str, object]] = []
+        orig_connect = hub_mgr._connect_multiaddr_async
+
+        async def spy_connect(addr_str: str, *, add_to_dht=None) -> str:
+            calls.append((addr_str, add_to_dht))
+            return await orig_connect(addr_str, add_to_dht=add_to_dht)
+
+        with patch.object(hub_mgr, "_connect_multiaddr_async", spy_connect):
+            connected = hub_mgr.bootstrap_from_peers(
+                [
+                    {
+                        "peer_id": seeder_mgr.peer_id,
+                        "role": "seeder",
+                        "addrs": [
+                            f"/ip4/0.0.0.0/tcp/40157/p2p/{seeder_mgr.peer_id}",
+                            *seeder_mgr.addrs,
+                        ],
+                    }
+                ],
+                timeout=3.0,
+            )
+        self.assertEqual(connected, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0][0].startswith("/ip4/0.0.0.0/"))
+        self.assertFalse(calls[0][1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

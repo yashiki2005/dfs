@@ -14,6 +14,7 @@ libp2p は TCP ではなく QUIC を使う。OST の TLS/TCP 経路は残し、�
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import random
 import struct
@@ -293,6 +294,7 @@ class Libp2pChunkServer:
         trio.run(self._run)
 
     async def _run(self) -> None:
+        _configure_libp2p_logging()
         self._stream_limiter, self._drain_limiter = _new_stream_limiters(
             self.max_concurrent_streams
         )
@@ -441,12 +443,61 @@ def _extract_peer_id(value: str) -> str:
     return str(peer_id)
 
 
+def _is_unspecified_multiaddr(addr: str) -> bool:
+    s = str(addr or "").strip()
+    return s.startswith("/ip4/0.0.0.0/") or s.startswith("/ip6/::/")
+
+
+class _Libp2pNoiseFilter(logging.Filter):
+    """Drop repetitive benign py-libp2p disconnect/unspecified-addr log spam."""
+
+    _SUPPRESSED_PREFIXES = (
+        "Error reading from hop stream from ",
+        "Failed to open TCP stream: all attempts to connect to 0.0.0.0",
+        "Failed to open TCP stream: all attempts to connect to [::]",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if any(msg.startswith(p) for p in self._SUPPRESSED_PREFIXES):
+            return False
+        if "No known addresses to peer " in msg and msg.startswith("Failed to open stream to "):
+            return False
+        return True
+
+
+_LIBP2P_LOGGING_CONFIGURED = False
+
+
+def _configure_libp2p_logging() -> None:
+    """Tune py-libp2p loggers so routine peer disconnects do not flood logs."""
+    global _LIBP2P_LOGGING_CONFIGURED
+    raw_level = os.environ.get("DFS_LIBP2P_LOG_LEVEL", "").strip().upper()
+    if raw_level:
+        level = getattr(logging, raw_level, None)
+        if isinstance(level, int):
+            logging.getLogger("libp2p").setLevel(level)
+            logging.getLogger("libp2p.kad_dht").setLevel(level)
+            logging.getLogger("libp2p.relay.circuit_v2").setLevel(level)
+        _LIBP2P_LOGGING_CONFIGURED = True
+        return
+    if _LIBP2P_LOGGING_CONFIGURED:
+        return
+    _LIBP2P_LOGGING_CONFIGURED = True
+    logging.getLogger("libp2p.kad_dht").setLevel(logging.ERROR)
+    noise_filter = _Libp2pNoiseFilter()
+    for name in ("libp2p", "libp2p.relay.circuit_v2", "libp2p.kad_dht"):
+        lg = logging.getLogger(name)
+        if not any(isinstance(f, _Libp2pNoiseFilter) for f in lg.filters):
+            lg.addFilter(noise_filter)
+
+
 def _split_p2p_addrs(addrs: Sequence[str]) -> Tuple[List[str], List[str]]:
     direct: List[str] = []
     relay: List[str] = []
     for a in addrs:
         s = str(a).strip()
-        if not s:
+        if not s or _is_unspecified_multiaddr(s):
             continue
         if "/p2p-circuit" in s:
             relay.append(s)
@@ -677,6 +728,7 @@ class Libp2pHostManager:
             self._ready.set()
 
     async def _serve_loop(self) -> None:
+        _configure_libp2p_logging()
         self._stream_limiter, self._drain_limiter = _new_stream_limiters(
             self.max_concurrent_streams
         )
@@ -776,21 +828,31 @@ class Libp2pHostManager:
     async def _connect_bootstrap_peers(self) -> None:
         for bp in self.bootstrap_peers:
             try:
-                await self._connect_multiaddr_async(bp)
+                await self._connect_multiaddr_async(bp, add_to_dht=True)
             except Exception:
                 continue
 
-    async def _connect_multiaddr_async(self, addr_str: str) -> str:
+    async def _connect_multiaddr_async(
+        self, addr_str: str, *, add_to_dht: Optional[bool] = None
+    ) -> str:
         assert self._host is not None
         pinfo = _peer_info(addr_str)
         conns = getattr(self._host.get_network(), "connections", {}) or {}
         if pinfo.peer_id not in conns:
             await self._host.connect(pinfo)
         if self._dht is not None:
-            try:
-                await self._dht.add_peer(pinfo.peer_id)
-            except Exception:
-                pass
+            should_add = add_to_dht
+            if should_add is None:
+                try:
+                    protos = self._host.get_peerstore().get_protocols(pinfo.peer_id)
+                    should_add = "/ipfs/kad/1.0.0" in protos
+                except Exception:
+                    should_add = False
+            if should_add:
+                try:
+                    await self._dht.add_peer(pinfo.peer_id)
+                except Exception:
+                    pass
         return str(pinfo.peer_id)
 
     def build_circuit_addrs(self, relay_addrs: Sequence[str]) -> List[str]:
@@ -878,7 +940,7 @@ class Libp2pHostManager:
         for addr in self.build_circuit_addrs(source_relays):
             if addr not in combined:
                 combined.append(addr)
-        return combined if combined else list(self.addrs)
+        return combined if combined else [a for a in self.addrs if not _is_unspecified_multiaddr(a)]
 
     def bootstrap_from_peers(
         self,
@@ -896,7 +958,12 @@ class Libp2pHostManager:
         for item in peers:
             if isinstance(item, str):
                 s = item.strip()
-                if s and "/p2p/" in s and (not self.peer_id or not s.endswith(f"/p2p/{self.peer_id}")):
+                if (
+                    s
+                    and not _is_unspecified_multiaddr(s)
+                    and "/p2p/" in s
+                    and (not self.peer_id or not s.endswith(f"/p2p/{self.peer_id}"))
+                ):
                     if "/p2p-circuit" not in s:
                         secondary.append(s)
                 continue
@@ -909,7 +976,7 @@ class Libp2pHostManager:
             is_hub = role in ("hub", "root", "writer")
             for raw in item.get("addrs") or []:
                 s = str(raw or "").strip()
-                if not s or "/p2p/" not in s or "/p2p-circuit" in s:
+                if not s or _is_unspecified_multiaddr(s) or "/p2p/" not in s or "/p2p-circuit" in s:
                     continue
                 if is_hub and s not in discovered_relays:
                     discovered_relays.append(s)
@@ -949,7 +1016,9 @@ class Libp2pHostManager:
                     if pid_part in tried_peers:
                         continue
                     try:
-                        await self._connect_multiaddr_async(addr)
+                        await self._connect_multiaddr_async(
+                            addr, add_to_dht=(pid_part in hub_peer_ids)
+                        )
                         tried_peers.add(pid_part)
                         connected += 1
                         if (

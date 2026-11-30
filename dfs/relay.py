@@ -374,7 +374,13 @@ class RelayHub:
         pid = str(peer_id or "").strip()
         if not pid:
             raise ValueError("peer_id is required")
-        cleaned_addrs = [str(a).strip() for a in (addrs or ()) if str(a).strip()]
+        cleaned_addrs = [
+            str(a).strip()
+            for a in (addrs or ())
+            if str(a).strip()
+            and not str(a).strip().startswith("/ip4/0.0.0.0/")
+            and not str(a).strip().startswith("/ip6/::/")
+        ]
         cleaned_node_id = str(node_id or "").strip()
         cleaned_sync_id = str(sync_id or "").strip()
         with self._lock:
