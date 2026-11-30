@@ -46,18 +46,8 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
     }
 }
 
-$Synced = $false
-try {
-    uv sync --project $InstallDir --extra libp2p
-    if ($LASTEXITCODE -eq 0) { $Synced = $true }
-} catch {
-    $Synced = $false
-}
-if (-not $Synced) {
-    Write-Warning "[dfs] libp2p extra failed on this environment; installing core dependencies..."
-    uv sync --project $InstallDir
-    if ($LASTEXITCODE -ne 0) { throw "uv sync failed with exit code $LASTEXITCODE" }
-}
+uv sync --project $InstallDir
+if ($LASTEXITCODE -ne 0) { throw "uv sync failed with exit code $LASTEXITCODE" }
 
 if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Force -Path $BinDir | Out-Null }
 $VenvScripts = Join-Path $InstallDir ".venv\Scripts"

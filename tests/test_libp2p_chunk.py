@@ -859,5 +859,203 @@ class TestLibp2pHostManagerAndDHT(unittest.TestCase):
             self.assertEqual(libp2p_chunk._memory_budget_caps(), (4, 16, 8))
 
 
+class TestLibp2pStreamClosing(unittest.TestCase):
+    def setUp(self) -> None:
+        if not is_libp2p_available():
+            self.skipTest("libp2p is not installed")
+
+    def test_finish_server_stream_delayed_fin_respects_timeout_and_closes(self) -> None:
+        import trio
+        from dfs.libp2p_chunk import _finish_server_stream
+
+        events: list[str] = []
+
+        class SlowFinStream:
+            async def close_write(self) -> None:
+                events.append("close_write")
+
+            async def read(self, n: int) -> bytes:
+                events.append("read")
+                await trio.sleep(2.0)
+                return b""
+
+            async def close(self) -> None:
+                events.append("close")
+
+        async def _run() -> float:
+            limiter = trio.CapacityLimiter(1)
+            t0 = time.monotonic()
+            await _finish_server_stream(
+                SlowFinStream(), drain_timeout=0.05, drain_limiter=limiter
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(limiter.borrowed_tokens, 0)
+            return elapsed
+
+        elapsed = trio.run(_run)
+        self.assertEqual(events, ["close_write", "read", "close"])
+        self.assertLess(elapsed, 0.5)
+
+    def test_finish_server_stream_cancelled_during_drain_still_closes(self) -> None:
+        import trio
+        from dfs.libp2p_chunk import _finish_server_stream
+
+        events: list[str] = []
+        reading_started = trio.Event()
+
+        class BlockingFinStream:
+            async def close_write(self) -> None:
+                events.append("close_write")
+
+            async def read(self, n: int) -> bytes:
+                events.append("read")
+                reading_started.set()
+                await trio.sleep_forever()
+                return b""
+
+            async def close(self) -> None:
+                events.append("close")
+
+        async def _run() -> None:
+            limiter = trio.CapacityLimiter(1)
+            with trio.CancelScope() as cs:
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(
+                        lambda: _finish_server_stream(
+                            BlockingFinStream(),
+                            drain_timeout=5.0,
+                            drain_limiter=limiter,
+                        )
+                    )
+                    await reading_started.wait()
+                    cs.cancel()
+            self.assertTrue(cs.cancelled_caught)
+            self.assertEqual(limiter.borrowed_tokens, 0)
+
+        trio.run(_run)
+        self.assertEqual(events, ["close_write", "read", "close"])
+
+    def test_server_enforces_max_concurrent_streams(self) -> None:
+        import struct
+        import trio
+        from dfs.libp2p_chunk import Libp2pHostManager, _pack_request
+
+        wid = hashlib.sha256(b"limit-test").hexdigest()
+        mgr = Libp2pHostManager(
+            store={wid: b"limit-test"},
+            listen=["/ip4/127.0.0.1/udp/0/quic-v1"],
+            enable_dht=False,
+            max_concurrent_streams=1,
+            stream_drain_timeout=0.5,
+        )
+
+        class MockMuxedConn:
+            peer_id = "12D3KooWMockPeer"
+
+        class SlowRequestStream:
+            def __init__(self, unblock: trio.Event) -> None:
+                self.muxed_conn = MockMuxedConn()
+                self._unblock = unblock
+                self.reset_called = False
+                self.closed = False
+                req = _pack_request(b"H", [wid])
+                frame = struct.pack(">I", len(req)) + req
+                self._buf = bytearray(frame)
+                self.written = bytearray()
+
+            async def read(self, n: int) -> bytes:
+                if not self._buf:
+                    await self._unblock.wait()
+                    return b""
+                out = bytes(self._buf[:n])
+                del self._buf[:n]
+                return out
+
+            async def write(self, data: bytes) -> None:
+                self.written.extend(data)
+
+            async def close_write(self) -> None:
+                pass
+
+            async def reset(self) -> None:
+                self.reset_called = True
+
+            async def close(self) -> None:
+                self.closed = True
+
+        async def _run() -> None:
+            mgr._stream_limiter = trio.CapacityLimiter(1)
+            mgr._drain_limiter = trio.CapacityLimiter(1)
+            unblock = trio.Event()
+            s1 = SlowRequestStream(unblock)
+            s2 = SlowRequestStream(unblock)
+
+            async with trio.open_nursery() as nursery:
+                nursery.start_soon(mgr._handle_stream, s1)
+                await trio.sleep(0.05)
+                # 2nd concurrent stream must be rejected immediately
+                await mgr._handle_stream(s2)
+                self.assertTrue(s2.reset_called)
+                self.assertTrue(s2.closed)
+                self.assertEqual(bytes(s2.written), b"")
+                unblock.set()
+
+            self.assertEqual(mgr._stream_limiter.borrowed_tokens, 0)
+
+        trio.run(_run)
+
+    def test_quic_response_preserved_when_client_delays_fin(self) -> None:
+        import struct
+        import trio
+        from dfs.libp2p_chunk import (
+            PROTOCOL_ID,
+            Libp2pHostManager,
+            _pack_request,
+            _read_exact,
+        )
+
+        blob = b"stop-sending-regression-" * 256
+        wid = hashlib.sha256(blob).hexdigest()
+        server_mgr = Libp2pHostManager(
+            store={wid: blob},
+            listen=["/ip4/127.0.0.1/udp/0/quic-v1"],
+            enable_dht=False,
+            stream_drain_timeout=0.5,
+        ).start()
+        self.addCleanup(server_mgr.close)
+
+        client_mgr = Libp2pHostManager(
+            listen=["/ip4/127.0.0.1/udp/0/quic-v1"],
+            enable_dht=False,
+        ).start()
+        self.addCleanup(client_mgr.close)
+
+        async def _raw_delayed_fin_get() -> bytes:
+            assert client_mgr._host is not None
+            pid = await client_mgr._ensure_connected_async(
+                server_mgr.peer_id, server_mgr.addrs, timeout=5.0
+            )
+            stream = await client_mgr._host.new_stream(pid, [PROTOCOL_ID])
+            try:
+                req = _pack_request(b"G", [wid])
+                await stream.write(struct.pack(">I", len(req)) + req)
+                # Intentionally delay close_write() (FIN) until after server responds
+                await trio.sleep(0.1)
+                frame_len = struct.unpack(">I", await _read_exact(stream, 4))[0]
+                body = await _read_exact(stream, frame_len)
+                close_write = getattr(stream, "close_write", None)
+                if callable(close_write):
+                    await close_write()
+                return body
+            finally:
+                with trio.CancelScope(shield=True):
+                    await stream.close()
+
+        body = client_mgr._run_sync(_raw_delayed_fin_get)
+        self.assertEqual(body[:1], b"O")
+        resp_len = struct.unpack(">I", body[1:5])[0]
+        self.assertEqual(body[5 : 5 + resp_len], blob)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -79,10 +79,7 @@ jobs:
           fi
           PY_BIN="$(python -c 'import sys; print(sys.executable)')"
           uv pip install --python "$PY_BIN" pyinstaller
-          if ! uv pip install --python "$PY_BIN" ".[libp2p]"; then
-            echo "[release] libp2p extra failed on ${{ matrix.target }}; falling back to core dependencies" >&2
-            uv pip install --python "$PY_BIN" .
-          fi
+          uv pip install --python "$PY_BIN" .
 
       - name: Build standalone binaries
         shell: bash -l {0}

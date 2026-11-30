@@ -33,6 +33,8 @@ PROTOCOL_ID = "/dfs/chunk/1.0.0"
 MAX_BATCH_ITEMS = 65_536
 MAX_BLOB_BYTES = 256 * 1024 * 1024
 MAX_FRAME_BYTES = 512 * 1024 * 1024
+DEFAULT_STREAM_DRAIN_TIMEOUT_S = 0.5
+DEFAULT_MAX_CONCURRENT_STREAMS = 64
 
 try:  # pragma: no cover - 依存環境で分岐
     import trio
@@ -115,25 +117,58 @@ async def _read_exact(stream: Any, n: int) -> bytes:
     return bytes(buf)
 
 
-async def _finish_server_stream(stream: Any) -> None:
+async def _close_rejected_stream(stream: Any) -> None:
+    try:
+        await stream.reset()
+    except Exception:
+        pass
+    try:
+        with trio.CancelScope(shield=True):
+            await stream.close()
+    except Exception:
+        pass
+
+
+async def _finish_server_stream(
+    stream: Any,
+    *,
+    drain_timeout: float = DEFAULT_STREAM_DRAIN_TIMEOUT_S,
+    drain_limiter: Optional[Any] = None,
+) -> None:
     """Half-close write side first so the client can drain without STOP_SENDING.
 
     In py-libp2p 0.8.3+, ``QUICStream.close()`` calls ``close_read()``, which
     sends a ``STOP_SENDING`` frame if the peer has not yet sent FIN; the client
     QUIC implementation treats ``STOP_SENDING`` on an outbound stream as a full
     stream close and discards buffered response data. Half-closing write first
-    and waiting briefly for the client's FIN avoids racing the response read.
+    and waiting briefly for the client's FIN avoids racing the response read,
+    while bounding the wait duration and concurrent draining streams.
     """
+    acquired_drain = False
     try:
         close_write = getattr(stream, "close_write", None)
         if callable(close_write):
             await close_write()
-            with trio.move_on_after(5.0):
-                while await stream.read(1024):
-                    pass
+            if drain_timeout > 0:
+                can_drain = True
+                if drain_limiter is not None:
+                    try:
+                        drain_limiter.acquire_nowait()
+                        acquired_drain = True
+                    except Exception:
+                        can_drain = False
+                if can_drain:
+                    with trio.move_on_after(drain_timeout):
+                        while await stream.read(1024):
+                            pass
     except Exception:
         pass
     finally:
+        if acquired_drain and drain_limiter is not None:
+            try:
+                drain_limiter.release()
+            except Exception:
+                pass
         try:
             with trio.CancelScope(shield=True):
                 await stream.close()
@@ -204,17 +239,23 @@ class Libp2pChunkServer:
         listen: Optional[Sequence[str]] = None,
         psk: Optional[str] = None,
         allowed_peer_ids: Optional[Iterable[str]] = None,
+        max_concurrent_streams: int = DEFAULT_MAX_CONCURRENT_STREAMS,
+        stream_drain_timeout: float = DEFAULT_STREAM_DRAIN_TIMEOUT_S,
     ):
         _require_libp2p()
         self.store = store
         self.listen = list(listen or ["/ip4/0.0.0.0/udp/0/quic-v1"])
         self.psk = psk
+        self.max_concurrent_streams = max(1, int(max_concurrent_streams))
+        self.stream_drain_timeout = max(0.0, float(stream_drain_timeout))
         self.peer_id: str = ""
         self.addrs: List[str] = []
         self.error: Optional[BaseException] = None
         self._stop = threading.Event()
         self._on_ready: Optional[Any] = None
         self._lock = threading.RLock()
+        self._stream_limiter: Optional[Any] = None
+        self._drain_limiter: Optional[Any] = None
         self._allowed_peer_ids: Optional[Set[str]] = (
             {str(p).strip() for p in allowed_peer_ids if str(p).strip()}
             if allowed_peer_ids is not None
@@ -241,6 +282,8 @@ class Libp2pChunkServer:
         trio.run(self._run)
 
     async def _run(self) -> None:
+        self._stream_limiter = trio.CapacityLimiter(self.max_concurrent_streams)
+        self._drain_limiter = trio.CapacityLimiter(max(1, self.max_concurrent_streams // 2))
         host = new_host(psk=self.psk, auto_persist=False, enable_quic=True)
         host.set_stream_handler(PROTOCOL_ID, self._handle_stream)
         async with host.run([Multiaddr(addr) for addr in self.listen]):
@@ -254,61 +297,70 @@ class Libp2pChunkServer:
     async def _handle_stream(self, stream: Any) -> None:
         remote_peer = str(getattr(getattr(stream, "muxed_conn", None), "peer_id", "") or "")
         if not self._is_peer_allowed(remote_peer):
-            try:
-                await stream.reset()
-            except Exception:
-                pass
-            try:
-                await stream.close()
-            except Exception:
-                pass
+            await _close_rejected_stream(stream)
             return
-        try:
-            frame_len = struct.unpack(">I", await _read_exact(stream, 4))[0]
-            if frame_len > MAX_FRAME_BYTES:
-                raise ValueError("Request frame too large")
-            frame = await _read_exact(stream, frame_len)
-            if not frame:
-                raise ValueError("Empty request frame")
-            op = frame[:1]
-            if op == b"L":
-                body = _handle_list_frame(frame, self.store)
-                await stream.write(struct.pack(">I", len(body)) + body)
-                await _finish_server_stream(stream)
+        acquired = False
+        if self._stream_limiter is not None:
+            try:
+                self._stream_limiter.acquire_nowait()
+                acquired = True
+            except Exception:
+                await _close_rejected_stream(stream)
                 return
-            count = struct.unpack(">I", frame[1:5])[0]
-            if count > MAX_BATCH_ITEMS:
-                raise ValueError("Too many wire_ids")
-            wire_ids = _parse_wire_ids(frame[5:], count)
-            if op == b"H":
-                body = b"O" + bytes(1 if wid in self.store else 0 for wid in wire_ids)
-                await stream.write(struct.pack(">I", len(body)) + body)
-            elif op == b"G":
-                total_len = 1
-                for wid in wire_ids:
-                    blob = self.store.get(wid, b"")
-                    if len(blob) > MAX_BLOB_BYTES:
-                        raise ValueError("Chunk too large")
-                    total_len += 4 + len(blob)
-                    if total_len > MAX_FRAME_BYTES:
-                        raise ValueError("Response frame too large")
-                await stream.write(struct.pack(">I", total_len) + b"O")
-                for wid in wire_ids:
-                    blob = self.store.get(wid, b"")
-                    await stream.write(struct.pack(">I", len(blob)) + blob)
-            else:
-                raise ValueError(f"Unknown opcode: {op!r}")
-        except Exception:
+        try:
             try:
-                await stream.reset()
+                frame_len = struct.unpack(">I", await _read_exact(stream, 4))[0]
+                if frame_len > MAX_FRAME_BYTES:
+                    raise ValueError("Request frame too large")
+                frame = await _read_exact(stream, frame_len)
+                if not frame:
+                    raise ValueError("Empty request frame")
+                op = frame[:1]
+                if op == b"L":
+                    body = _handle_list_frame(frame, self.store)
+                    await stream.write(struct.pack(">I", len(body)) + body)
+                    await _finish_server_stream(
+                        stream,
+                        drain_timeout=self.stream_drain_timeout,
+                        drain_limiter=self._drain_limiter,
+                    )
+                    return
+                count = struct.unpack(">I", frame[1:5])[0]
+                if count > MAX_BATCH_ITEMS:
+                    raise ValueError("Too many wire_ids")
+                wire_ids = _parse_wire_ids(frame[5:], count)
+                if op == b"H":
+                    body = b"O" + bytes(1 if wid in self.store else 0 for wid in wire_ids)
+                    await stream.write(struct.pack(">I", len(body)) + body)
+                elif op == b"G":
+                    total_len = 1
+                    for wid in wire_ids:
+                        blob = self.store.get(wid, b"")
+                        if len(blob) > MAX_BLOB_BYTES:
+                            raise ValueError("Chunk too large")
+                        total_len += 4 + len(blob)
+                        if total_len > MAX_FRAME_BYTES:
+                            raise ValueError("Response frame too large")
+                    await stream.write(struct.pack(">I", total_len) + b"O")
+                    for wid in wire_ids:
+                        blob = self.store.get(wid, b"")
+                        await stream.write(struct.pack(">I", len(blob)) + blob)
+                else:
+                    raise ValueError(f"Unknown opcode: {op!r}")
             except Exception:
-                pass
-            try:
-                await stream.close()
-            except Exception:
-                pass
-            return
-        await _finish_server_stream(stream)
+                await _close_rejected_stream(stream)
+                return
+            await _finish_server_stream(
+                stream,
+                drain_timeout=self.stream_drain_timeout,
+                drain_limiter=self._drain_limiter,
+            )
+        finally:
+            if acquired and self._stream_limiter is not None:
+                try:
+                    self._stream_limiter.release()
+                except Exception:
+                    pass
 
     def close(self) -> None:
         self._stop.set()
@@ -492,9 +544,13 @@ class Libp2pHostManager:
         enable_dcutr: bool = True,
         bootstrap_peers: Sequence[str] = (),
         enable_upnp: Optional[bool] = None,
+        max_concurrent_streams: int = DEFAULT_MAX_CONCURRENT_STREAMS,
+        stream_drain_timeout: float = DEFAULT_STREAM_DRAIN_TIMEOUT_S,
     ) -> None:
         _require_libp2p()
         self.store = store
+        self.max_concurrent_streams = max(1, int(max_concurrent_streams))
+        self.stream_drain_timeout = max(0.0, float(stream_drain_timeout))
         if listen:
             self.listen = list(listen)
         else:
@@ -543,6 +599,8 @@ class Libp2pHostManager:
         self._relay_discovery: Optional[Any] = None
         self._relay_transport: Optional[Any] = None
         self._bg_nursery: Optional[Any] = None
+        self._stream_limiter: Optional[Any] = None
+        self._drain_limiter: Optional[Any] = None
 
     def set_allowed_peer_ids(self, peer_ids: Optional[Iterable[str]]) -> None:
         with self._lock:
@@ -607,6 +665,8 @@ class Libp2pHostManager:
             self._ready.set()
 
     async def _serve_loop(self) -> None:
+        self._stream_limiter = trio.CapacityLimiter(self.max_concurrent_streams)
+        self._drain_limiter = trio.CapacityLimiter(max(1, self.max_concurrent_streams // 2))
         enable_upnp = os.environ.get("DFS_LIBP2P_UPNP", "0").strip() == "1"
         host = new_host(
             key_pair=self.key_pair,
@@ -909,62 +969,71 @@ class Libp2pHostManager:
     async def _handle_stream(self, stream: Any) -> None:
         remote_peer = str(getattr(getattr(stream, "muxed_conn", None), "peer_id", "") or "")
         if not self.is_peer_allowed(remote_peer):
-            try:
-                await stream.reset()
-            except Exception:
-                pass
-            try:
-                await stream.close()
-            except Exception:
-                pass
+            await _close_rejected_stream(stream)
             return
-        try:
-            frame_len = struct.unpack(">I", await _read_exact(stream, 4))[0]
-            if frame_len > MAX_FRAME_BYTES:
-                raise ValueError("Request frame too large")
-            frame = await _read_exact(stream, frame_len)
-            if not frame:
-                raise ValueError("Empty request frame")
-            op = frame[:1]
-            if op == b"L":
-                body = _handle_list_frame(frame, self.store)
-                await stream.write(struct.pack(">I", len(body)) + body)
-                await _finish_server_stream(stream)
+        acquired = False
+        if self._stream_limiter is not None:
+            try:
+                self._stream_limiter.acquire_nowait()
+                acquired = True
+            except Exception:
+                await _close_rejected_stream(stream)
                 return
-            count = struct.unpack(">I", frame[1:5])[0]
-            if count > MAX_BATCH_ITEMS:
-                raise ValueError("Too many wire_ids")
-            wire_ids = _parse_wire_ids(frame[5:], count)
-            if op == b"H":
-                body = b"O" + bytes(1 if _store_contains(self.store, wid) else 0 for wid in wire_ids)
-                await stream.write(struct.pack(">I", len(body)) + body)
-            elif op == b"G":
-                blobs: List[bytes] = []
-                total_len = 1
-                for wid in wire_ids:
-                    blob = _store_get(self.store, wid)
-                    if len(blob) > MAX_BLOB_BYTES:
-                        raise ValueError("Chunk too large")
-                    total_len += 4 + len(blob)
-                    if total_len > MAX_FRAME_BYTES:
-                        raise ValueError("Response frame too large")
-                    blobs.append(blob)
-                await stream.write(struct.pack(">I", total_len) + b"O")
-                for blob in blobs:
-                    await stream.write(struct.pack(">I", len(blob)) + blob)
-            else:
-                raise ValueError(f"Unknown opcode: {op!r}")
-        except Exception:
+        try:
             try:
-                await stream.reset()
+                frame_len = struct.unpack(">I", await _read_exact(stream, 4))[0]
+                if frame_len > MAX_FRAME_BYTES:
+                    raise ValueError("Request frame too large")
+                frame = await _read_exact(stream, frame_len)
+                if not frame:
+                    raise ValueError("Empty request frame")
+                op = frame[:1]
+                if op == b"L":
+                    body = _handle_list_frame(frame, self.store)
+                    await stream.write(struct.pack(">I", len(body)) + body)
+                    await _finish_server_stream(
+                        stream,
+                        drain_timeout=self.stream_drain_timeout,
+                        drain_limiter=self._drain_limiter,
+                    )
+                    return
+                count = struct.unpack(">I", frame[1:5])[0]
+                if count > MAX_BATCH_ITEMS:
+                    raise ValueError("Too many wire_ids")
+                wire_ids = _parse_wire_ids(frame[5:], count)
+                if op == b"H":
+                    body = b"O" + bytes(1 if _store_contains(self.store, wid) else 0 for wid in wire_ids)
+                    await stream.write(struct.pack(">I", len(body)) + body)
+                elif op == b"G":
+                    blobs: List[bytes] = []
+                    total_len = 1
+                    for wid in wire_ids:
+                        blob = _store_get(self.store, wid)
+                        if len(blob) > MAX_BLOB_BYTES:
+                            raise ValueError("Chunk too large")
+                        total_len += 4 + len(blob)
+                        if total_len > MAX_FRAME_BYTES:
+                            raise ValueError("Response frame too large")
+                        blobs.append(blob)
+                    await stream.write(struct.pack(">I", total_len) + b"O")
+                    for blob in blobs:
+                        await stream.write(struct.pack(">I", len(blob)) + blob)
+                else:
+                    raise ValueError(f"Unknown opcode: {op!r}")
             except Exception:
-                pass
-            try:
-                await stream.close()
-            except Exception:
-                pass
-            return
-        await _finish_server_stream(stream)
+                await _close_rejected_stream(stream)
+                return
+            await _finish_server_stream(
+                stream,
+                drain_timeout=self.stream_drain_timeout,
+                drain_limiter=self._drain_limiter,
+            )
+        finally:
+            if acquired and self._stream_limiter is not None:
+                try:
+                    self._stream_limiter.release()
+                except Exception:
+                    pass
 
     def _run_sync(self, afn: Any, *args: Any) -> Any:
         self.start()

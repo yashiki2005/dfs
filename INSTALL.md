@@ -61,7 +61,7 @@ curl -sSL https://raw.githubusercontent.com/yashiki2005/dfs/main/scripts/install
 ```
 
 - Places binaries in a writable directory already on `PATH` (`/opt/homebrew/bin` or `/usr/local/bin`) if available, or falls back to `~/.local/bin` and idempotently appends it to `~/.zshrc` / `~/.bashrc` / `~/.profile` (set `DFS_NO_MODIFY_PATH=1` to skip shell rc edits).
-- Attempts `uv sync --extra libp2p` first and falls back to core dependencies (`uv sync`) if the environment cannot build/install `libp2p`.
+- Installs `dfs` and its required dependencies (including `libp2p>=0.8.3`) via `uv sync`; aborts installation if `uv sync` fails.
 
 ### Windows (PowerShell)
 ```powershell

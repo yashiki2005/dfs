@@ -63,7 +63,7 @@ dfs pull ./restored
 - **手軽な共有とブラウザ UI**:
   - `dfs web`: スマホやブラウザから直接閲覧・操作できるファイル共有 & Web CLI サーバーを起動します。
   - `dfs share` / `dfscli invite`: RunPod などの一時的なクラウド環境向けに、読み取り専用招待トークンや 1 行の `curl | bash` ブートストラップコマンドを発行します。
-- **NAT 越え・柔軟なトランスポート**: LAN/ICE での直接接続、暗号化 WebSocket/HTTP リレーへの自動フォールバックを標準装備し、`libp2p` extra 導入時には libp2p/QUIC による複数シード分散配信（512 MiB 実測で 1 シード比約 4 倍の高速化）も利用できます。
+- **NAT 越え・柔軟なトランスポート**: LAN/ICE での直接接続、暗号化 WebSocket/HTTP リレーへの自動フォールバックに加え、libp2p/QUIC による複数シード分散配信（512 MiB 実測で 1 シード比約 4 倍の高速化）を標準装備しています。
 - **アーカイブ & オフライン配布**: `dfscli archive` / `dfscli import` で、可搬な `tar.gz` バンドル（PAR2 リカバリブロックや BitTorrent 対応）を作成・展開できます。
 - **Copy-on-Write スナップショット**: macOS の APFS（`clonefile`）や Linux の Btrfs サブボリュームを活用した高速なローカルスナップショット（`dfscli fs`）に対応しています。
 
@@ -78,9 +78,9 @@ dfs pull ./restored
 - 主要 Python ライブラリ:
   - [cryptography](https://github.com/pyca/cryptography)（ChaCha20-Poly1305 AEAD・HKDF・scrypt・TLS/X.509）
   - [dnspython](https://github.com/rthalley/dnspython)（DNS / DNSSEC レコード参照）
+  - [py-libp2p](https://github.com/libp2p/py-libp2p)（QUIC による P2P 複数シード分散配信）
   - [python-zstandard](https://github.com/indygreg/python-zstandard)（Zstandard 圧縮）
 - オプション:
-  - **P2P 分散配信（`libp2p` extra）**: [py-libp2p](https://github.com/libp2p/py-libp2p)（`uv sync --extra libp2p` / `pip install 'dfs[libp2p]'`、ワンライナーは自動試行）
   - **FUSE マウント（`dfscli mount`）**: [fusepy](https://github.com/fusepy/fusepy) + [macFUSE](https://github.com/macfuse/macfuse) / [FUSE-T](https://github.com/macos-fuse-t/fuse-t)（macOS）または [libfuse](https://github.com/libfuse/libfuse)（Linux）
   - [par2cmdline](https://github.com/Parchive/par2cmdline)（`par2`）— `dfscli archive` の PAR2 生成・修復用
   - [libqrencode](https://github.com/fukuchi/libqrencode)（`qrencode`）— `dfscli web` の QR コード表示用

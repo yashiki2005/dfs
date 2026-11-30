@@ -61,7 +61,7 @@ curl -sSL https://raw.githubusercontent.com/yashiki2005/dfs/main/scripts/install
 ```
 
 - 書き込み可能な `PATH` 上のディレクトリ（`/opt/homebrew/bin` または `/usr/local/bin`）があればそこへ、無ければ `~/.local/bin` へ配置し、必要に応じて `~/.zshrc` / `~/.bashrc` / `~/.profile` に `PATH` を自動追記します（`DFS_NO_MODIFY_PATH=1` で追記を抑止できます）。
-- まず `uv sync --extra libp2p` を試行し、環境都合で失敗した場合は自動的にコア依存（`uv sync`）へフォールバックします。
+- `uv sync` により `libp2p>=0.8.3` を含む必須依存関係を一括インストールします（失敗時はインストールを中断します）。
 
 ### Windows (PowerShell)
 ```powershell

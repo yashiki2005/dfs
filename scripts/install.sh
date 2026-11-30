@@ -123,9 +123,9 @@ _uv_sync() {
   fi
 }
 
-if ! _uv_sync --extra libp2p; then
-  echo "[dfs] libp2p extra failed on this environment; installing core dependencies..." >&2
-  _uv_sync
+if ! _uv_sync; then
+  echo "[dfs] Failed to install dependencies via uv sync. Aborting installation." >&2
+  exit 1
 fi
 
 if ! mkdir -p "$BIN_DIR" 2>/dev/null || ! ln -sf "$INSTALL_DIR/.venv/bin/dfs" "$BIN_DIR/dfs" 2>/dev/null; then

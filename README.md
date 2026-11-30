@@ -64,7 +64,7 @@ dfs pull ./restored
 - **Easy Sharing & Web UI**:
   - `dfs web`: Start a browser-accessible file sharing & Web CLI UI (great for phones or quick transfers).
   - `dfs share` / `dfscli invite`: Generate read-only invite tokens or one-line `curl | bash` bootstrap scripts for ephemeral workers (e.g., RunPod).
-- **NAT Traversal & Flexible Transport**: Connects directly over LAN/ICE, falls back to an encrypted WebSocket/HTTP relay across strict NATs, and optionally supports multi-seed libp2p/QUIC chunk distribution when the `libp2p` extra is installed (~4x multi-seed throughput gains in 512 MiB benchmarks).
+- **NAT Traversal & Flexible Transport**: Connects directly over LAN/ICE, falls back to an encrypted WebSocket/HTTP relay across strict NATs, and supports multi-seed libp2p/QUIC chunk distribution out of the box (~4x multi-seed throughput gains in 512 MiB benchmarks).
 - **Archive & Offline Bundles**: Export/import portable `tar.gz` bundles (with optional PAR2 recovery blocks or BitTorrent metadata) via `dfscli archive` and `dfscli import`.
 - **Copy-on-Write Snapshots**: Integrates with APFS (`clonefile`) on macOS and Btrfs subvolumes on Linux for fast local snapshots (`dfscli fs`).
 
@@ -79,9 +79,9 @@ dfs pull ./restored
 - Core Python libraries:
   - [cryptography](https://github.com/pyca/cryptography) (ChaCha20-Poly1305 AEAD, HKDF, scrypt, TLS/X.509)
   - [dnspython](https://github.com/rthalley/dnspython) (DNS / DNSSEC record lookup)
+  - [py-libp2p](https://github.com/libp2p/py-libp2p) (P2P multi-seed distribution over QUIC)
   - [python-zstandard](https://github.com/indygreg/python-zstandard) (Zstandard compression)
 - Optional:
-  - **P2P multi-seed distribution (`libp2p` extra)**: [py-libp2p](https://github.com/libp2p/py-libp2p) (`uv sync --extra libp2p` / `pip install 'dfs[libp2p]'`; attempted automatically by the one-line installer)
   - **FUSE mount (`dfs mount` / `dfscli mount`)**: [fusepy](https://github.com/fusepy/fusepy) + [macFUSE](https://github.com/macfuse/macfuse) / [FUSE-T](https://github.com/macos-fuse-t/fuse-t) (macOS) or [libfuse](https://github.com/libfuse/libfuse) (Linux)
   - [par2cmdline](https://github.com/Parchive/par2cmdline) (`par2`) for PAR2 parity in `dfscli archive`
   - [libqrencode](https://github.com/fukuchi/libqrencode) (`qrencode`) for terminal QR codes in `dfscli web`
