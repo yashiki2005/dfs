@@ -1144,12 +1144,18 @@ class TestLibp2pNoiseAndAddrFiltering(unittest.TestCase):
 
     def test_unspecified_addrs_filtered_from_split_and_effective_addrs(self) -> None:
         from unittest.mock import patch
-        from dfs.libp2p_chunk import Libp2pHostManager, _split_p2p_addrs
+        from dfs.libp2p_chunk import Libp2pHostManager, _is_unspecified_multiaddr, _split_p2p_addrs
+
+        self.assertTrue(_is_unspecified_multiaddr("/ip4/0.0.0.0"))
+        self.assertTrue(_is_unspecified_multiaddr("/ip6/::"))
+        self.assertTrue(_is_unspecified_multiaddr("/ip6/0:0:0:0:0:0:0:0/tcp/4001"))
+        self.assertFalse(_is_unspecified_multiaddr("/ip4/127.0.0.1/tcp/4001"))
 
         direct, relay = _split_p2p_addrs(
             [
                 "/ip4/0.0.0.0/tcp/40157/p2p/12D3KooWTest",
                 "/ip6/::/tcp/57268/p2p/12D3KooWTest",
+                "/ip6/0:0:0:0:0:0:0:0/tcp/57268/p2p/12D3KooWTest",
                 "/ip4/203.0.113.10/udp/4001/quic-v1/p2p/12D3KooWTest",
                 "/ip4/203.0.113.1/tcp/4001/p2p/12D3KooWRelay/p2p-circuit/p2p/12D3KooWTest",
             ]
@@ -1170,22 +1176,40 @@ class TestLibp2pNoiseAndAddrFiltering(unittest.TestCase):
 
     def test_noise_filter_suppresses_benign_libp2p_spam(self) -> None:
         import logging
-        from dfs.libp2p_chunk import _Libp2pNoiseFilter
+        from dfs import libp2p_chunk
 
-        flt = _Libp2pNoiseFilter()
-        make_rec = lambda msg: logging.LogRecord("libp2p", logging.WARNING, "", 0, msg, (), None)
-        self.assertFalse(
-            flt.filter(
-                make_rec(
-                    "Failed to open stream to 12D3KooWTest: No known addresses to peer 12D3KooWTest"
-                )
+        class CaptureHandler(logging.Handler):
+            def __init__(self) -> None:
+                super().__init__()
+                self.messages: list[str] = []
+
+            def emit(self, record: logging.LogRecord) -> None:
+                self.messages.append(record.getMessage())
+
+        root_libp2p = logging.getLogger("libp2p")
+        cap = CaptureHandler()
+        root_libp2p.addHandler(cap)
+        prev_configured = libp2p_chunk._LIBP2P_LOGGING_CONFIGURED
+        libp2p_chunk._LIBP2P_LOGGING_CONFIGURED = False
+        try:
+            libp2p_chunk._configure_libp2p_logging()
+            logging.getLogger("libp2p.relay.circuit_v2.protocol").error(
+                "Error reading from hop stream from 12D3KooWTest: boom"
             )
-        )
-        self.assertFalse(flt.filter(make_rec("Error reading from hop stream from 12D3KooWTest: ")))
-        self.assertFalse(
-            flt.filter(make_rec("Failed to open TCP stream: all attempts to connect to 0.0.0.0:40157 failed"))
-        )
-        self.assertTrue(flt.filter(make_rec("Unexpected fatal host error")))
+            logging.getLogger("libp2p.transport.tcp.tcp").warning(
+                "Failed to open TCP stream: all attempts to connect to 0.0.0.0:40157 failed"
+            )
+            logging.getLogger("libp2p.kad_dht.peer_routing").warning(
+                "Failed to open stream to 12D3KooWTest: No known addresses to peer 12D3KooWTest"
+            )
+            logging.getLogger("libp2p.relay.circuit_v2.protocol").error(
+                "Unexpected fatal host error"
+            )
+        finally:
+            root_libp2p.removeHandler(cap)
+            libp2p_chunk._LIBP2P_LOGGING_CONFIGURED = prev_configured
+
+        self.assertEqual(cap.messages, ["Unexpected fatal host error"])
 
     def test_bootstrap_from_peers_skips_dht_for_non_hub_seeder(self) -> None:
         from unittest.mock import patch

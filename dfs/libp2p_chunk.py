@@ -14,6 +14,7 @@ libp2p は TCP ではなく QUIC を使う。OST の TLS/TCP 経路は残し、�
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import os
 import random
@@ -445,7 +446,30 @@ def _extract_peer_id(value: str) -> str:
 
 def _is_unspecified_multiaddr(addr: str) -> bool:
     s = str(addr or "").strip()
-    return s.startswith("/ip4/0.0.0.0/") or s.startswith("/ip6/::/")
+    if not s:
+        return False
+    if Multiaddr is not None:
+        try:
+            maddr = Multiaddr(s)
+            for proto_name in ("ip4", "ip6"):
+                try:
+                    val = maddr.value_for_protocol(proto_name)
+                except Exception:
+                    val = None
+                if val and ipaddress.ip_address(val).is_unspecified:
+                    return True
+            return False
+        except Exception:
+            pass
+    parts = s.split("/")
+    for idx, tok in enumerate(parts):
+        if tok in ("ip4", "ip6") and idx + 1 < len(parts):
+            try:
+                if ipaddress.ip_address(parts[idx + 1]).is_unspecified:
+                    return True
+            except ValueError:
+                pass
+    return False
 
 
 class _Libp2pNoiseFilter(logging.Filter):
@@ -469,9 +493,33 @@ class _Libp2pNoiseFilter(logging.Filter):
 _LIBP2P_LOGGING_CONFIGURED = False
 
 
+def _ensure_libp2p_handler() -> logging.Handler:
+    root_libp2p = logging.getLogger("libp2p")
+    for h in root_libp2p.handlers:
+        if getattr(h, "_dfs_libp2p_handler", False):
+            return h
+    if root_libp2p.handlers:
+        return root_libp2p.handlers[0]
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    handler._dfs_libp2p_handler = True  # type: ignore[attr-defined]
+    root_libp2p.addHandler(handler)
+    return handler
+
+
+def _iter_libp2p_loggers() -> List[logging.Logger]:
+    loggers: List[logging.Logger] = [logging.getLogger("libp2p")]
+    for name, obj in list(logging.Logger.manager.loggerDict.items()):
+        if isinstance(obj, logging.Logger) and (name == "libp2p" or name.startswith("libp2p.")):
+            if obj not in loggers:
+                loggers.append(obj)
+    return loggers
+
+
 def _configure_libp2p_logging() -> None:
     """Tune py-libp2p loggers so routine peer disconnects do not flood logs."""
     global _LIBP2P_LOGGING_CONFIGURED
+    _ensure_libp2p_handler()
     raw_level = os.environ.get("DFS_LIBP2P_LOG_LEVEL", "").strip().upper()
     if raw_level:
         level = getattr(logging, raw_level, None)
@@ -479,6 +527,9 @@ def _configure_libp2p_logging() -> None:
             logging.getLogger("libp2p").setLevel(level)
             logging.getLogger("libp2p.kad_dht").setLevel(level)
             logging.getLogger("libp2p.relay.circuit_v2").setLevel(level)
+            for lg in _iter_libp2p_loggers():
+                for h in lg.handlers:
+                    h.setLevel(level)
         _LIBP2P_LOGGING_CONFIGURED = True
         return
     if _LIBP2P_LOGGING_CONFIGURED:
@@ -486,10 +537,10 @@ def _configure_libp2p_logging() -> None:
     _LIBP2P_LOGGING_CONFIGURED = True
     logging.getLogger("libp2p.kad_dht").setLevel(logging.ERROR)
     noise_filter = _Libp2pNoiseFilter()
-    for name in ("libp2p", "libp2p.relay.circuit_v2", "libp2p.kad_dht"):
-        lg = logging.getLogger(name)
-        if not any(isinstance(f, _Libp2pNoiseFilter) for f in lg.filters):
-            lg.addFilter(noise_filter)
+    for lg in _iter_libp2p_loggers():
+        for h in lg.handlers:
+            if not any(isinstance(f, _Libp2pNoiseFilter) for f in h.filters):
+                h.addFilter(noise_filter)
 
 
 def _split_p2p_addrs(addrs: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -845,6 +896,11 @@ class Libp2pHostManager:
             if should_add is None:
                 try:
                     protos = self._host.get_peerstore().get_protocols(pinfo.peer_id)
+                    for _ in range(5):
+                        if protos:
+                            break
+                        await trio.sleep(0.02)
+                        protos = self._host.get_peerstore().get_protocols(pinfo.peer_id)
                     should_add = "/ipfs/kad/1.0.0" in protos
                 except Exception:
                     should_add = False
