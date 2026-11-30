@@ -129,6 +129,17 @@ async def _close_rejected_stream(stream: Any) -> None:
         pass
 
 
+def _new_stream_limiters(max_concurrent_streams: int) -> Tuple[Any, Any]:
+    """ストリーム数とドレイン数の上限を同数で初期化する。
+
+    ドレインをストリーム上限より少なくすると、上限超過側が待機をスキップして
+    close され、QUIC の STOP_SENDING により応答が破棄されるため、必ず同数にする。
+    """
+    stream_limiter = trio.CapacityLimiter(max_concurrent_streams)
+    drain_limiter = trio.CapacityLimiter(max_concurrent_streams)
+    return stream_limiter, drain_limiter
+
+
 async def _finish_server_stream(
     stream: Any,
     *,
@@ -282,8 +293,9 @@ class Libp2pChunkServer:
         trio.run(self._run)
 
     async def _run(self) -> None:
-        self._stream_limiter = trio.CapacityLimiter(self.max_concurrent_streams)
-        self._drain_limiter = trio.CapacityLimiter(max(1, self.max_concurrent_streams // 2))
+        self._stream_limiter, self._drain_limiter = _new_stream_limiters(
+            self.max_concurrent_streams
+        )
         host = new_host(psk=self.psk, auto_persist=False, enable_quic=True)
         host.set_stream_handler(PROTOCOL_ID, self._handle_stream)
         async with host.run([Multiaddr(addr) for addr in self.listen]):
@@ -665,8 +677,9 @@ class Libp2pHostManager:
             self._ready.set()
 
     async def _serve_loop(self) -> None:
-        self._stream_limiter = trio.CapacityLimiter(self.max_concurrent_streams)
-        self._drain_limiter = trio.CapacityLimiter(max(1, self.max_concurrent_streams // 2))
+        self._stream_limiter, self._drain_limiter = _new_stream_limiters(
+            self.max_concurrent_streams
+        )
         enable_upnp = os.environ.get("DFS_LIBP2P_UPNP", "0").strip() == "1"
         host = new_host(
             key_pair=self.key_pair,

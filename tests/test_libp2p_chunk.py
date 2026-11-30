@@ -1056,6 +1056,86 @@ class TestLibp2pStreamClosing(unittest.TestCase):
         resp_len = struct.unpack(">I", body[1:5])[0]
         self.assertEqual(body[5 : 5 + resp_len], blob)
 
+    def test_host_manager_drain_limiter_matches_stream_limiter(self) -> None:
+        from dfs.libp2p_chunk import Libp2pHostManager
+
+        mgr = Libp2pHostManager(
+            listen=["/ip4/127.0.0.1/udp/0/quic-v1"],
+            enable_dht=False,
+            max_concurrent_streams=6,
+            stream_drain_timeout=0.5,
+        ).start()
+        self.addCleanup(mgr.close)
+        self.assertEqual(mgr._stream_limiter.total_tokens, 6)
+        self.assertEqual(mgr._drain_limiter.total_tokens, 6)
+
+    def test_all_stream_slots_can_drain_without_skipping(self) -> None:
+        import struct
+        import trio
+        from dfs.libp2p_chunk import (
+            Libp2pHostManager,
+            _new_stream_limiters,
+            _pack_request,
+        )
+
+        class MockMuxedConn:
+            peer_id = "12D3KooWMockPeer"
+
+        class ConcurrentRequestStream:
+            def __init__(self, drain_reads: list[int]) -> None:
+                self.muxed_conn = MockMuxedConn()
+                request = _pack_request(b"H", [])
+                frame = struct.pack(">I", len(request)) + request
+                self._buf = bytearray(frame)
+                self._drain_reads = drain_reads
+                self.written = bytearray()
+                self.reset_called = False
+                self.closed = False
+
+            async def read(self, n: int) -> bytes:
+                if self._buf:
+                    out = bytes(self._buf[:n])
+                    del self._buf[:n]
+                    return out
+                self._drain_reads.append(1)
+                await trio.sleep(0.05)
+                return b""
+
+            async def write(self, data: bytes) -> None:
+                self.written.extend(data)
+
+            async def close_write(self) -> None:
+                pass
+
+            async def reset(self) -> None:
+                self.reset_called = True
+
+            async def close(self) -> None:
+                self.closed = True
+
+        async def _run() -> None:
+            mgr = Libp2pHostManager(
+                store={},
+                listen=["/ip4/127.0.0.1/udp/0/quic-v1"],
+                enable_dht=False,
+                max_concurrent_streams=4,
+                stream_drain_timeout=0.2,
+            )
+            mgr._stream_limiter, mgr._drain_limiter = _new_stream_limiters(4)
+            drain_reads: list[int] = []
+            streams = [ConcurrentRequestStream(drain_reads) for _ in range(4)]
+
+            async with trio.open_nursery() as nursery:
+                for stream in streams:
+                    nursery.start_soon(mgr._handle_stream, stream)
+
+            self.assertEqual(len(drain_reads), 4)
+            for stream in streams:
+                self.assertTrue(stream.closed)
+                self.assertFalse(stream.reset_called)
+
+        trio.run(_run)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
