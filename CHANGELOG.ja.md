@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Added
+
+- オンデマンド遅延フェッチ FUSE マウント（`dfs mount --lazy` / `dfscli mount --lazy`）を追加（メタデータのみで即座にマウントし、メモリ＋ディスクの 2 段 LRU キャッシュ・Singleflight 重複排除・適応的シーケンシャル先読み・書き込み時の CoW オーバーレイ＋Copy-up＋差分マニフェスト push に対応）
+- `dfs` 統合 CLI と `dfscli` の両方に `--cache-size`（`512M`, `2G`, `0`=無制限等）・`--cache-dir`・`--prefetch` オプションを追加（`dfs mount` での `--allow-other` / `--debug` / `--backend` 転送にも対応）
+
 ## [0.1.0] - 2026-11-15
 
 初回公開リリース。
@@ -39,5 +46,6 @@
 - 招待トークンは`tree_secret`を含むBearer資格情報として厳重に管理する必要がある
 - 公開L2/L3を直接インターネットへ置く場合は、防火壁、レート制限、容量制限が必要
 
-[Unreleased]: https://github.com/yashiki2005/dfs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/yashiki2005/dfs/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/yashiki2005/dfs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/yashiki2005/dfs/releases/tag/v0.1.0

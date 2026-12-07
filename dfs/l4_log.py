@@ -655,6 +655,310 @@ class MerkleTreeBuilder:
             self.warnings.append(f"cannot persist OST index: {e}")
         return root_pid, root_wid
 
+    def upload_overlay(
+        self,
+        base_entries: Sequence[Dict[str, Any]],
+        overlay_dir: Path,
+        deleted_paths: Sequence[str],
+        *,
+        sub_path: str = "",
+    ) -> Tuple[str, str]:
+        """既存のベースマニフェストにローカルオーバーレイ（追加・変更・削除）をマージして PUT する。
+
+        未変更のベースファイルはチャンクを再読み込み・再アップロードせず、既存メタデータを再利用する。
+        """
+        self.warnings = []
+        norm_sub = sub_path.strip("/")
+        deleted_set = set()
+        for raw_del in deleted_paths:
+            rel = raw_del.strip("/")
+            if not rel:
+                continue
+            full_rel = f"{norm_sub}/{rel}" if norm_sub else rel
+            deleted_set.add(full_rel)
+
+        def _is_deleted(rel_path: str) -> bool:
+            if rel_path in deleted_set:
+                return True
+            parts = rel_path.split("/")
+            for i in range(1, len(parts)):
+                if "/".join(parts[:i]) in deleted_set:
+                    return True
+            return False
+
+        # Build virtual tree: dir_dict[name] = {"type": "dir", "children": {...}, "metadata": {...}, "local_path": Optional[Path]}
+        #                     or {"type": "base_file", "entry": row}
+        #                     or {"type": "local_file", "path": Path}
+        root_vnode: Dict[str, Any] = {
+            "type": "dir",
+            "children": {},
+            "metadata": {},
+            "compression": self.compression,
+            "local_path": None,
+        }
+
+        def _ensure_vdir(rel_parts: List[str]) -> Dict[str, Any]:
+            cur = root_vnode
+            for part in rel_parts:
+                children = cur["children"]
+                nxt = children.get(part)
+                if nxt is None or nxt.get("type") != "dir":
+                    nxt = {
+                        "type": "dir",
+                        "children": {},
+                        "metadata": {},
+                        "compression": self.compression,
+                        "local_path": None,
+                    }
+                    children[part] = nxt
+                cur = nxt
+            return cur
+
+        for row in base_entries:
+            rel = str(row.get("path", "")).strip("/")
+            if not rel or _is_deleted(rel):
+                continue
+            parts = [normalize_name(p) for p in rel.split("/") if p]
+            if not parts:
+                continue
+            parent = _ensure_vdir(parts[:-1])
+            name = parts[-1]
+            if row.get("type") == "dir":
+                vdir = _ensure_vdir(parts)
+                vdir["metadata"] = dict(row.get("metadata") or {})
+                vdir["compression"] = row.get("compression") or self.compression
+            elif row.get("type") == "file":
+                parent["children"][name] = {
+                    "type": "base_file",
+                    "entry": row,
+                }
+
+        overlay_root = Path(overlay_dir).resolve()
+        if overlay_root.exists():
+            for cur_root, dirnames, filenames in os.walk(overlay_root):
+                cur_p = Path(cur_root)
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in self.IGNORED_NAMES and not d.startswith("._")
+                )
+                rel_from_ov = cur_p.relative_to(overlay_root)
+                rel_parts_ov = [] if str(rel_from_ov) == "." else list(rel_from_ov.parts)
+                full_parts = ([normalize_name(p) for p in norm_sub.split("/") if p] if norm_sub else []) + [
+                    normalize_name(p) for p in rel_parts_ov
+                ]
+                vdir = _ensure_vdir(full_parts)
+                vdir["local_path"] = cur_p
+                for dname in dirnames:
+                    sub_vdir = _ensure_vdir(full_parts + [normalize_name(dname)])
+                    sub_vdir["local_path"] = cur_p / dname
+                for fname in sorted(filenames):
+                    if fname in self.IGNORED_NAMES or fname.startswith("._"):
+                        continue
+                    fpath = cur_p / fname
+                    if fpath.is_symlink():
+                        self.warnings.append(f"skipping symlink: {fpath}")
+                        continue
+                    vdir["children"][normalize_name(fname)] = {
+                        "type": "local_file",
+                        "path": fpath,
+                    }
+
+        def _entry(store_id: str) -> Dict[str, Any]:
+            return {} if store_id == self.default_store else {"store": store_id}
+
+        def _one_pass(force_new: set):
+            pending: Dict[str, Dict[str, bytes]] = {}
+            reused: Dict[str, Tuple[str, str, str]] = {}
+            packed: Dict[str, Tuple[str, str, str]] = {}
+            all_wire_ids: set = set()
+            all_wire_stores: Dict[str, str] = {}
+
+            def _flush(store_id: str) -> None:
+                batch = pending.get(store_id)
+                if not batch:
+                    return
+                self._client(store_id).batch_put_if_absent(batch, assume_absent=True)
+                pending[store_id] = {}
+
+            def _stage(plaintext: bytes, policy: str) -> Tuple[str, str, str, str]:
+                plain_id = self.crypto.compute_plain_id(plaintext).hex()
+                hit = None if plain_id in force_new else self._index_get(self.index.get(plain_id))
+                if hit is not None:
+                    wire_id, store_id, codec = hit
+                    store_id = store_id or self.default_store
+                    reused.setdefault(plain_id, (wire_id, store_id, codec))
+                    all_wire_ids.add(wire_id)
+                    all_wire_stores[wire_id] = store_id
+                    return plain_id, wire_id, store_id, codec
+                already = packed.get(plain_id)
+                if already is not None:
+                    wire_id, store_id, codec = already
+                    all_wire_ids.add(wire_id)
+                    all_wire_stores[wire_id] = store_id
+                    return plain_id, wire_id, store_id, codec
+                store_id = self._store_for_new_chunk()
+                pack_pid, wire_id, blob = self.crypto.pack_chunk(
+                    plaintext, compression=policy
+                )
+                assert pack_pid == plain_id
+                codec = self.crypto.chunk_codec(blob)
+                pending.setdefault(store_id, {})[wire_id] = blob
+                packed[plain_id] = (wire_id, store_id, codec)
+                all_wire_ids.add(wire_id)
+                all_wire_stores[wire_id] = store_id
+                return plain_id, wire_id, store_id, codec
+
+            def _walk_vdir(vnode: Dict[str, Any]) -> Tuple[str, str, str, str]:
+                dir_policy = vnode.get("compression") or self.compression
+                items: List[Dict[str, Any]] = []
+                for name in sorted(vnode["children"].keys()):
+                    child = vnode["children"][name]
+                    ctype = child["type"]
+                    if ctype == "base_file":
+                        row = child["entry"]
+                        chunks = [dict(c) for c in (row.get("chunks") or [])]
+                        for c in chunks:
+                            wid = c.get("wire_id")
+                            if wid:
+                                all_wire_ids.add(wid)
+                                all_wire_stores[wid] = c.get("store") or self.default_store
+                        item_entry = {
+                            "codec": row.get("codec", "none"),
+                            "compression": row.get("compression", "none"),
+                            "metadata": row.get("metadata") or {},
+                            "name": name,
+                            "size": int(row.get("size", 0)),
+                            "type": "file",
+                            "chunks": chunks,
+                        }
+                        if len(chunks) == 1:
+                            item_entry["plain_id"] = chunks[0]["plain_id"]
+                            item_entry["wire_id"] = chunks[0]["wire_id"]
+                            if chunks[0].get("store") and chunks[0]["store"] != self.default_store:
+                                item_entry["store"] = chunks[0]["store"]
+                        items.append(item_entry)
+                    elif ctype == "local_file":
+                        item = child["path"]
+                        item_policy = effective_policy(item, overlay_root, self.compression)
+                        chunks_out: List[Dict[str, Any]] = []
+                        offset = 0
+                        with item.open("rb") as source:
+                            while True:
+                                raw_chunk = source.read(FILE_CHUNK_BYTES)
+                                if not raw_chunk and chunks_out:
+                                    break
+                                pid, wid, sid, codec = _stage(raw_chunk, item_policy)
+                                chunk_entry = {
+                                    "codec": codec,
+                                    "offset": offset,
+                                    "plain_id": pid,
+                                    "size": len(raw_chunk),
+                                    "wire_id": wid,
+                                }
+                                chunk_entry.update(_entry(sid))
+                                chunks_out.append(chunk_entry)
+                                offset += len(raw_chunk)
+                                if len(raw_chunk) < FILE_CHUNK_BYTES:
+                                    break
+                        codecs = {c["codec"] for c in chunks_out}
+                        codec = next(iter(codecs)) if len(codecs) == 1 else "mixed"
+                        item_entry = {
+                            "codec": codec,
+                            "compression": item_policy,
+                            "metadata": self._metadata(item),
+                            "name": name,
+                            "size": offset,
+                            "type": "file",
+                            "chunks": chunks_out,
+                        }
+                        if len(chunks_out) == 1:
+                            item_entry.update({
+                                "plain_id": chunks_out[0]["plain_id"],
+                                "wire_id": chunks_out[0]["wire_id"],
+                                **(
+                                    {}
+                                    if "store" not in chunks_out[0]
+                                    else {"store": chunks_out[0]["store"]}
+                                ),
+                            })
+                        items.append(item_entry)
+                    elif ctype == "dir":
+                        sub_pid, sub_wid, sub_sid, sub_codec = _walk_vdir(child)
+                        sub_meta = (
+                            self._metadata(child["local_path"])
+                            if child.get("local_path") is not None
+                            else dict(child.get("metadata") or {})
+                        )
+                        item_entry = {
+                            "codec": sub_codec,
+                            "compression": child.get("compression") or self.compression,
+                            "metadata": sub_meta,
+                            "name": name,
+                            "plain_id": sub_pid,
+                            "type": "dir",
+                            "wire_id": sub_wid,
+                        }
+                        item_entry.update(_entry(sub_sid))
+                        items.append(item_entry)
+                items.sort(key=lambda e: e["name"])
+                has_multichunk = any(
+                    e.get("type") == "file" and len(e.get("chunks", [])) > 1
+                    for e in items
+                )
+                dir_meta = (
+                    self._metadata(vnode["local_path"])
+                    if vnode.get("local_path") is not None
+                    else dict(vnode.get("metadata") or {})
+                )
+                dir_bytes = canonical_json(
+                    {
+                        "compression": dir_policy,
+                        "entries": items,
+                        "format": "dfs-dir-v2" if has_multichunk else "dfs-dir-v1",
+                        "metadata": dir_meta,
+                    }
+                )
+                return _stage(dir_bytes, dir_policy)
+
+            root = _walk_vdir(root_vnode)
+            self._last_wire_ids = set(all_wire_ids)
+            self._last_wire_stores = dict(all_wire_stores)
+            for store_id in list(pending):
+                _flush(store_id)
+            return pending, reused, packed, root
+
+        pending, reused, packed, (root_pid, root_wid, root_sid, _root_codec) = _one_pass(force_new=set())
+        for plain_id, (wire_id, store_id, codec) in packed.items():
+            self.index[plain_id] = (wire_id, store_id, codec)
+
+        missing_plain: set = set()
+        if reused:
+            by_store: Dict[str, list] = {}
+            for plain_id, (wire, store_id, _codec) in reused.items():
+                by_store.setdefault(store_id, []).append((plain_id, wire))
+            for store_id, pairs in by_store.items():
+                try:
+                    presence = self._client(store_id).batch_has([w for _pid, w in pairs])
+                except Exception:
+                    missing_plain.update(pid for pid, _w in pairs)
+                    continue
+                for plain_id, wire in pairs:
+                    if not presence.get(wire, False):
+                        missing_plain.add(plain_id)
+
+        if missing_plain:
+            pending, reused, packed, (root_pid, root_wid, root_sid, _root_codec) = _one_pass(force_new=missing_plain)
+
+        for plain_id, (wire_id, store_id, codec) in packed.items():
+            self.index[plain_id] = (wire_id, store_id, codec)
+
+        self.root_store = root_sid
+        self._replicate_chunks()
+        try:
+            self._save_index_file()
+        except OSError as e:
+            self.warnings.append(f"cannot persist OST index: {e}")
+        return root_pid, root_wid
+
     def _replicate_chunks(self) -> None:
         """今回の版に含まれる塊を、読み取り用の複製 OST へコピーする。"""
         if not self.replicas or not self._last_wire_ids:
@@ -1065,6 +1369,7 @@ class MerkleTreeBuilder:
                     "plain_id": entry.get("plain_id", ""),
                     "codec": entry.get("codec", "none"),
                     "compression": entry.get("compression", "none"),
+                    "metadata": entry.get("metadata") or {},
                     "store": child_store,
                 }
                 if etype == "file":

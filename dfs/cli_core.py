@@ -511,6 +511,30 @@ def _push(node: DFSNode, remote: Remote, delegated_mounts: Optional[Dict[str, st
     return log_env, wire_bytes
 
 
+def _push_overlay(
+    node: DFSNode,
+    remote: Remote,
+    base_entries: List[Dict[str, Any]],
+    overlay_dir: Path,
+    deleted_paths: Sequence[str],
+    *,
+    sub_path: str = "",
+) -> Tuple[dict, int]:
+    _require_writable(remote)
+    _invalidate_cache(node)
+    log_env, wire_bytes = node.push_overlay(
+        base_entries,
+        overlay_dir,
+        deleted_paths,
+        delegation_epoch=int(remote.epoch),
+        now=int(time.time()),
+        sub_path=sub_path,
+    )
+    version = int(log_env["payload"]["version"])
+    _save_cached_version(node, version)
+    return log_env, wire_bytes
+
+
 # ==========================================
 # パスの扱い
 # ==========================================

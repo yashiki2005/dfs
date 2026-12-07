@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .crypto import KDF_DEFAULT, ContentAddressedCrypto, sha256_hex
 from .l2_registry import DirectoryRegistryService, ServiceUnavailableError
@@ -576,6 +576,40 @@ class DFSNode:
         wire_bytes = self.ost.bytes_sent
         self.clayfs._auto_prune_snapshots()
         return log_env, snap_dir, wire_bytes
+
+    def push_overlay(
+        self,
+        base_entries: List[Dict[str, Any]],
+        overlay_dir: Path,
+        deleted_paths: Sequence[str],
+        *,
+        delegation_epoch: int,
+        now: int,
+        sub_path: str = "",
+    ) -> Tuple[dict, int]:
+        """ベースマニフェスト + ローカルオーバーレイの変更分だけをアップロードして 1 版を確定する。"""
+        self.ost.reset_metrics()
+        with self.ost.session():
+            root_pid, root_wid = self.builder.upload_overlay(
+                base_entries,
+                overlay_dir,
+                deleted_paths,
+                sub_path=sub_path,
+            )
+        for warning in self.builder.warnings:
+            print(f"[dfs] warning: {warning}", file=sys.stderr)
+
+        log_env = self.l4.commit(
+            registry=self.registry,
+            root_plain_id=root_pid,
+            root_wire_id=root_wid,
+            delegation_epoch=delegation_epoch,
+            ost_endpoint=list(self.ost_endpoints),
+            now=now,
+            role_epoch=self.role_epoch,
+        )
+        wire_bytes = self.ost.bytes_sent
+        return log_env, wire_bytes
 
     def pull(self, expected_writer_pubkey: Optional[str] = None) -> Path:
         old_pin = self.l4.pin

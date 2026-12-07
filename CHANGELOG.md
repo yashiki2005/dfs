@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Added
+
+- On-demand lazy-fetch FUSE mount (`dfs mount --lazy` / `dfscli mount --lazy`) with metadata-only startup, two-tier LRU chunk cache (memory + disk), singleflight deduplication, adaptive sequential prefetching, and CoW overlay writes with differential manifest push (`copy-up` + `push_overlay`)
+- Lazy mount configuration options on both `dfs` and `dfscli`: `--cache-size` (e.g., `512M`, `2G`, `0` for unlimited), `--cache-dir`, `--prefetch`, plus forwarding `--allow-other`, `--debug`, and `--backend` in `dfs mount`
+
 ## [0.1.0] - 2026-11-15
 
 Initial public release.
@@ -39,5 +46,6 @@ Initial public release.
 - Invite tokens must be strictly protected as Bearer credentials containing `tree_secret`
 - Exposing L2/L3 directly to the public internet requires a firewall, rate limiting, and storage quotas
 
-[Unreleased]: https://github.com/yashiki2005/dfs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/yashiki2005/dfs/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/yashiki2005/dfs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/yashiki2005/dfs/releases/tag/v0.1.0

@@ -270,6 +270,20 @@ def _cmd_mount(args: argparse.Namespace) -> int:
     argv = ["mount", remote, mountpoint]
     if args.read_only:
         argv.append("--read-only")
+    if args.lazy:
+        argv.append("--lazy")
+    if args.cache_size is not None:
+        argv.extend(["--cache-size", str(args.cache_size)])
+    if args.cache_dir:
+        argv.extend(["--cache-dir", str(args.cache_dir)])
+    if args.prefetch is not None:
+        argv.extend(["--prefetch", str(args.prefetch)])
+    if args.allow_other:
+        argv.append("--allow-other")
+    if args.debug:
+        argv.append("--debug")
+    if args.backend:
+        argv.extend(["--backend", args.backend])
     return int(cli_main.main(argv) or 0)
 
 
@@ -356,6 +370,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("remote", help="Remote (or mountpoint if using default 'local:')")
     p.add_argument("mountpoint", nargs="?", default=None, help="Local mountpoint")
     p.add_argument("--read-only", action="store_true", help="Read-only mount")
+    p.add_argument("--lazy", action="store_true", help="On-demand lazy fetch mount (with CoW overlay writes)")
+    p.add_argument("--cache-size", default=None, help="Cache size limit for --lazy (e.g. 512M, 2G, 0=unlimited)")
+    p.add_argument("--cache-dir", default=None, help="Cache directory for --lazy")
+    p.add_argument("--prefetch", type=int, default=None, help="Prefetch chunks for --lazy (0 disables)")
+    p.add_argument("--allow-other", action="store_true", help="Pass allow_other to FUSE")
+    p.add_argument("--debug", action="store_true", help="Enable mount debug logging")
+    p.add_argument(
+        "--backend",
+        choices=["auto", "fskit", "fuse-t", "macfuse", "dokan"],
+        default=None,
+        help="Mount backend (auto, fskit, fuse-t, macfuse, dokan)",
+    )
     p.set_defaults(func=_cmd_mount)
 
     p = sub.add_parser("list", help="List local services and remotes")

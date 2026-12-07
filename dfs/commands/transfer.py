@@ -607,47 +607,136 @@ def cmd_mount(args: argparse.Namespace) -> int:
         if not mountpoint.is_dir():
             raise _cm.UsageError(f"マウントポイントがディレクトリではありません: {mountpoint}")
 
+    lazy_mode = bool(getattr(args, "lazy", False))
     node = _cm.open_remote(remote, create=True)
-    _cm.refresh_cache(node)
 
-    def flush_to_dfs() -> None:
-        log_env, sent = _cm._push(node, remote)
-        print(
-            f"[dfscli] mount flush -> v{log_env['payload']['version']} "
-            f"| sent={sent} B",
-            file=_cm.sys.stderr,
+    lazy_fetcher = None
+    if lazy_mode:
+        import re as _re
+        from dfs.lazy_mount import (
+            DEFAULT_LAZY_CACHE_BYTES,
+            DEFAULT_PREFETCH_CHUNKS,
+            LazyChunkCache,
+            LazyChunkFetcher,
+            LazyTreeFuse,
+            parse_byte_size,
+        )
+        from dfs.paths import cache_dir as _dfs_cache_dir
+
+        raw_cache_size = getattr(args, "cache_size", None)
+        try:
+            cache_max_bytes = (
+                parse_byte_size(raw_cache_size)
+                if raw_cache_size is not None
+                else DEFAULT_LAZY_CACHE_BYTES
+            )
+        except ValueError as e:
+            raise _cm.UsageError(str(e)) from e
+
+        raw_prefetch = getattr(args, "prefetch", None)
+        prefetch_chunks = (
+            max(0, int(raw_prefetch))
+            if raw_prefetch is not None
+            else DEFAULT_PREFETCH_CHUNKS
         )
 
-    effective_read_only = bool(args.read_only or remote.read_only)
-    backend_pref = getattr(args, "backend", "auto") or "auto"
-    if _cm.sys.platform == "win32" and backend_pref in ("auto", "dokan"):
-        from dfs.dokan_mount import DOKAN_SUCCESS, mount_dokan
+        raw_cache_dir = getattr(args, "cache_dir", None)
+        if raw_cache_dir:
+            lazy_cache_path = Path(raw_cache_dir).expanduser()
+        else:
+            safe_name = _re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "default"
+            lazy_cache_path = _dfs_cache_dir() / "lazy" / safe_name
 
-        target_mp = raw_mountpoint.rstrip("\\/") + "\\" if is_win_drive else str(mountpoint)
-        try:
-            rc = mount_dokan(
-                node.clayfs.work_tree,
-                target_mp,
-                flush_to_dfs,
-                volname=f"dfs-{name}",
-                read_only=effective_read_only,
-                debug=bool(args.debug),
-                sync_delay=0.5,
-                dokan_library=getattr(args, "fuse_library", None),
+        entries = node.list_remote()
+        lazy_cache = LazyChunkCache(lazy_cache_path, max_bytes=cache_max_bytes)
+        effective_read_only = bool(args.read_only or remote.read_only)
+
+        def _fetch_grouped_with_session(wanted):
+            with node.read_ost.session():
+                return node.read_builder._fetch_grouped(wanted)
+
+        lazy_fetcher = LazyChunkFetcher(
+            _fetch_grouped_with_session,
+            node.read_builder.crypto.unpack_chunk,
+            lazy_cache,
+            default_store=node.read_builder.default_store,
+        )
+
+        overlay_dir = None if effective_read_only else (lazy_cache_path / "overlay")
+
+        def flush_lazy_to_dfs(ov_dir: Path, deleted_paths: set) -> None:
+            log_env, sent = _cm._push_overlay(
+                node,
+                remote,
+                entries,
+                ov_dir,
+                sorted(deleted_paths),
+                sub_path=sub,
             )
-        except (FileNotFoundError, OSError, RuntimeError) as e:
-            raise _cm.UsageError(f"Dokan マウントに失敗しました: {e}") from e
-        if rc != DOKAN_SUCCESS:
-            raise _cm.UsageError(f"Dokan マウントがエラー終了しました (code={rc})")
-        return 0
+            print(
+                f"[dfscli] lazy mount flush -> v{log_env['payload']['version']} "
+                f"| sent={sent} B",
+                file=_cm.sys.stderr,
+            )
 
-    try:
-        from dfs.fuse_mount import LocalTreeFuse
-    except ImportError as e:  # pragma: no cover - 依存環境
-        raise _cm.UsageError(
-            "mount には fusepy と macFUSE / fuse-t / FUSE が必要です "
-            "(pip install 'dfs[fuse]')"
-        ) from e
+        operations = LazyTreeFuse(
+            entries,
+            lazy_fetcher,
+            sub_path=sub,
+            prefetch_chunks=prefetch_chunks,
+            read_only=effective_read_only,
+            overlay_dir=overlay_dir,
+            flush_callback=None if effective_read_only else flush_lazy_to_dfs,
+            sync_delay=0.5,
+        )
+    else:
+        _cm.refresh_cache(node)
+
+        def flush_to_dfs() -> None:
+            log_env, sent = _cm._push(node, remote)
+            print(
+                f"[dfscli] mount flush -> v{log_env['payload']['version']} "
+                f"| sent={sent} B",
+                file=_cm.sys.stderr,
+            )
+
+        effective_read_only = bool(args.read_only or remote.read_only)
+        backend_pref = getattr(args, "backend", "auto") or "auto"
+        if _cm.sys.platform == "win32" and backend_pref in ("auto", "dokan"):
+            from dfs.dokan_mount import DOKAN_SUCCESS, mount_dokan
+
+            target_mp = raw_mountpoint.rstrip("\\/") + "\\" if is_win_drive else str(mountpoint)
+            try:
+                rc = mount_dokan(
+                    node.clayfs.work_tree,
+                    target_mp,
+                    flush_to_dfs,
+                    volname=f"dfs-{name}",
+                    read_only=effective_read_only,
+                    debug=bool(args.debug),
+                    sync_delay=0.5,
+                    dokan_library=getattr(args, "fuse_library", None),
+                )
+            except (FileNotFoundError, OSError, RuntimeError) as e:
+                raise _cm.UsageError(f"Dokan マウントに失敗しました: {e}") from e
+            if rc != DOKAN_SUCCESS:
+                raise _cm.UsageError(f"Dokan マウントがエラー終了しました (code={rc})")
+            return 0
+
+        try:
+            from dfs.fuse_mount import LocalTreeFuse
+        except ImportError as e:  # pragma: no cover - 依存環境
+            raise _cm.UsageError(
+                "mount には fusepy と macFUSE / fuse-t / FUSE が必要です "
+                "(pip install 'dfs[fuse]')"
+            ) from e
+
+        operations = LocalTreeFuse(
+            node.clayfs.work_tree,
+            flush_to_dfs,
+            read_only=effective_read_only,
+            sync_delay=0.5,
+        )
 
     backend_pref = getattr(args, "backend", "auto") or "auto"
     if _cm.sys.platform == "darwin":
@@ -656,19 +745,11 @@ def cmd_mount(args: argparse.Namespace) -> int:
         _configure_fuse_library(getattr(args, "fuse_library", None))
         candidates = [("FUSE", Path(os.environ.get("FUSE_LIBRARY_PATH", "/usr/lib/libfuse.so")), None)]
 
-    effective_read_only = bool(args.read_only or remote.read_only)
-    operations = LocalTreeFuse(
-        node.clayfs.work_tree,
-        flush_to_dfs,
-        read_only=effective_read_only,
-        sync_delay=0.5,
-    )
-
     base_options = {
         "fsname": f"dfs:{name}:{node.sub_path}",
         "volname": f"dfs-{name}",
         "foreground": True,
-        "nothreads": True,
+        "nothreads": not lazy_mode,
     }
     if args.allow_other:
         base_options["allow_other"] = True

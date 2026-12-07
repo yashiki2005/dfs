@@ -466,6 +466,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("remote", help="remote:path")
     p.add_argument("mountpoint", help="ローカルのマウントポイント（Windows は Z: 等も可）")
     p.add_argument("--read-only", action="store_true", help="読み取り専用でマウントする")
+    p.add_argument("--lazy", action="store_true", help="全量 pull せず、読まれたチャンクだけオンデマンド取得する（書き込み時はローカルオーバーレイ＋差分 push）")
+    p.add_argument(
+        "--cache-size",
+        default="2G",
+        help="--lazy 時のローカルキャッシュ上限（例: 512M, 2G, 0=無制限。既定: 2G）",
+    )
+    p.add_argument(
+        "--cache-dir",
+        default=None,
+        help="--lazy 時のキャッシュ保存先（既定: ~/.cache/dfs/lazy/<remote>）",
+    )
+    p.add_argument(
+        "--prefetch",
+        type=int,
+        default=8,
+        help="--lazy 時の先読みチャンク数（0 で無効。既定: 8）",
+    )
     p.add_argument("--allow-other", action="store_true", help="allow_other を FUSE に渡す")
     p.add_argument("--debug", action="store_true", help="マウントのデバッグログを出す")
     p.add_argument(
