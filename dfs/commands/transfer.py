@@ -19,7 +19,10 @@ from dfs.i18n import _
 def cmd_history(args: argparse.Namespace) -> int:
     """L2 の署名済み L4 ログ履歴を表示する。"""
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     remote = _cm._resolve_remote(store, name)
     path = ("/" + sub.lstrip("/")) if sub else remote.path
     if not path:
@@ -41,7 +44,10 @@ def cmd_history(args: argparse.Namespace) -> int:
 
 def cmd_ls(args: argparse.Namespace) -> int:
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     node = _cm.open_remote(_cm._resolve_remote(store, name), create=True)
     for e in _cm._rel_entries(node, _cm._norm_prefix(sub)):
         if e["type"] == "dir":
@@ -54,7 +60,10 @@ def cmd_ls(args: argparse.Namespace) -> int:
 def cmd_lsd(args: argparse.Namespace) -> int:
     """リモートの直下にあるディレクトリだけを一覧する。"""
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     node = _cm.open_remote(_cm._resolve_remote(store, name), create=True)
     for e in _cm._rel_entries(node, _cm._norm_prefix(sub)):
         if e["type"] == "dir":
@@ -64,7 +73,10 @@ def cmd_lsd(args: argparse.Namespace) -> int:
 
 def cmd_lsl(args: argparse.Namespace) -> int:
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     node = _cm.open_remote(_cm._resolve_remote(store, name), create=True)
     head_ts: Optional[int] = None
     try:
@@ -98,7 +110,10 @@ def cmd_lsl(args: argparse.Namespace) -> int:
 
 def cmd_lsjson(args: argparse.Namespace) -> int:
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     node = _cm.open_remote(_cm._resolve_remote(store, name), create=True)
     rows = []
     for e in _cm._all_entries(node, _cm._norm_prefix(sub)):
@@ -118,7 +133,10 @@ def cmd_lsjson(args: argparse.Namespace) -> int:
 
 def cmd_size(args: argparse.Namespace) -> int:
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     node = _cm.open_remote(_cm._resolve_remote(store, name), create=True)
     files = [e for e in _cm._all_entries(node, _cm._norm_prefix(sub)) if e["type"] == "file"]
     total = sum(int(e.get("size", 0)) for e in files)
@@ -135,7 +153,10 @@ def cmd_size(args: argparse.Namespace) -> int:
 
 def cmd_cat(args: argparse.Namespace) -> int:
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     if not sub:
         raise _cm.UsageError("cat にはファイルのパスが必要です（例: remote:dir/file.txt）")
     node = _cm.open_remote(_cm._resolve_remote(store, name), create=True)
@@ -594,7 +615,10 @@ def cmd_mount(args: argparse.Namespace) -> int:
     作業ツリーを FUSE に公開し、flush / fsync / unmount 時に DFS へ push する。
     """
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     remote = store.get(name)
     from dfs.dokan_mount import is_windows_drive_mountpoint
 
@@ -876,26 +900,36 @@ def cmd_mv(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_sync(args: argparse.Namespace) -> int:
-    """リモートの指定パスを、ローカルディレクトリと完全に一致させる。
+def _local_watch_signature(src_dir: Path, path_filter: Any) -> Tuple[Tuple[str, int, int], ...]:
+    """ローカルディレクトリの変更検知用軽量シグネチャ（相対パス, サイズ, mtime_ns）。"""
+    local = _cm._filter_local(_cm._collect_local(src_dir), path_filter)
+    items: List[Tuple[str, int, int]] = []
+    for rel, path in sorted(local.items()):
+        try:
+            st = path.stat()
+            items.append((rel, int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))))
+        except OSError:
+            items.append((rel, -1, -1))
+    return tuple(items)
 
-    既定では追加と更新だけを行う。``--delete`` を付けると、リモートにしかない
-    ものも消す。変更が無ければ版を作らない。
-    """
-    store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.dest, args.remote_name)
-    remote = store.get(name)
-    _cm._require_writable(remote)
-    prefix = _cm._norm_prefix(sub)
-    path_filter = _cm._path_filter(args)
-    local = _cm._filter_local(_cm._collect_local(Path(args.src)), path_filter)
 
-    node = _cm.open_remote(remote, create=True)
+def _sync_once(
+    node: _cm.DFSNode,
+    remote: _cm.Remote,
+    prefix: str,
+    src_dir: Path,
+    path_filter: Any,
+    *,
+    checksum: str,
+    delete: bool,
+    dry_run: bool,
+) -> bool:
+    local = _cm._filter_local(_cm._collect_local(src_dir), path_filter)
     _cm.refresh_cache(node)
     writes, deletes, unchanged = _cm.plan_changes(
-        node, prefix, local, checksum=args.checksum, path_filter=path_filter
+        node, prefix, local, checksum=checksum, path_filter=path_filter
     )
-    if not args.delete:
+    if not delete:
         deletes = []
 
     plan = ([f"add    {remote.name}:{path}" for path, _src, kind in writes if kind == "add"]
@@ -906,10 +940,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
             f"[dfscli] sync: 変更なし（{len(unchanged)} ファイルが同じ）。新しい版は作りません",
             file=_cm.sys.stderr,
         )
-        return 0
-    _print_plan("sync", plan, args.dry_run)
-    if args.dry_run:
-        return 0
+        return False
+    _print_plan("sync", plan, dry_run)
+    if dry_run:
+        return True
 
     _cm.apply_writes(node, writes)
     if deletes:
@@ -922,6 +956,151 @@ def cmd_sync(args: argparse.Namespace) -> int:
         f"[dfscli] sync OK -> v{log_env['payload']['version']} "
         f"| add={n_add} update={n_upd} delete={len(deletes)} "
         f"| same={len(unchanged)} | sent={sent} B"
+    )
+    return True
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """リモートの指定パスを、ローカルディレクトリと完全に一致させる。
+
+    既定では追加と更新だけを行う。``--delete`` を付けると、リモートにしかない
+    ものも消す。変更が無ければ版を作らない。``--watch`` でローカル変更を監視し
+    デバウンス後に自動 push する。
+    """
+    store = _cm.RemoteStore()
+    name, sub = _cm.split_remote_spec(args.dest, args.remote_name)
+    remote = store.get(name)
+    _cm._require_writable(remote)
+    prefix = _cm._norm_prefix(sub)
+    path_filter = _cm._path_filter(args)
+    src_dir = Path(args.src)
+
+    node = _cm.open_remote(remote, create=True)
+    _sync_once(
+        node,
+        remote,
+        prefix,
+        src_dir,
+        path_filter,
+        checksum=args.checksum,
+        delete=bool(args.delete),
+        dry_run=bool(args.dry_run),
+    )
+    if not getattr(args, "watch", False) or args.dry_run:
+        return 0
+
+    poll = max(0.2, float(getattr(args, "poll", 5) or 5))
+    debounce = max(0.0, float(getattr(args, "debounce", 1.0) or 0.0))
+    last_sig = _local_watch_signature(src_dir, path_filter)
+    print(
+        f"[dfscli] sync watch を開始します: {src_dir} -> {remote.name}:{prefix} "
+        f"(poll={poll}s, debounce={debounce}s)",
+        file=_cm.sys.stderr,
+    )
+    try:
+        while True:
+            time.sleep(poll)
+            try:
+                sig = _local_watch_signature(src_dir, path_filter)
+                if sig == last_sig:
+                    continue
+                if debounce > 0:
+                    deadline = time.monotonic() + debounce * 5
+                    while time.monotonic() < deadline:
+                        time.sleep(debounce)
+                        next_sig = _local_watch_signature(src_dir, path_filter)
+                        if next_sig == sig:
+                            break
+                        sig = next_sig
+                _sync_once(
+                    node,
+                    remote,
+                    prefix,
+                    src_dir,
+                    path_filter,
+                    checksum=args.checksum,
+                    delete=bool(args.delete),
+                    dry_run=False,
+                )
+                last_sig = sig
+            except Exception as e:  # noqa: BLE001 - 一時的な失敗では監視を止めない
+                print(f"[dfscli] sync watch failed: {e}", file=_cm.sys.stderr)
+                continue
+    except KeyboardInterrupt:
+        print("\n[dfscli] watch を終了します", file=_cm.sys.stderr)
+    return 0
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    """``share --workers N`` で各ワーカーが書き戻したサブツリーを一括回収する。"""
+    import dataclasses as _dc
+    import re as _re
+
+    store = _cm.RemoteStore()
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
+    remote = store.get(name)
+    base_wp = (getattr(args, "write_path", None) or sub or "out").strip().strip("/")
+    share_path = remote.path or (_cm.resolve_path(remote) if remote.key else "")
+    if not share_path:
+        raise _cm.UsageError(f"Remote {remote.name!r} にサブツリーパスがありません")
+
+    reg_client = _cm.cli_mod.RemoteRegistryClient(remote.registry_urls())
+    rows = reg_client.list_paths().get("paths", [])
+    prefix_path = f"{share_path.rstrip('/')}/{base_wp}-worker-"
+    worker_rows: List[Tuple[int, str, str, int]] = []
+    for row in rows:
+        p = str(row.get("path") or "")
+        if not p.startswith(prefix_path):
+            continue
+        tail = p[len(prefix_path) :]
+        if "/" in tail or not _re.fullmatch(r"\d+", tail):
+            continue
+        idx = int(tail)
+        head_ver = int(row.get("head_version") or 0)
+        worker_rows.append((idx, f"worker-{idx}", p, head_ver))
+
+    worker_rows.sort(key=lambda item: item[0])
+    max_workers = int(getattr(args, "workers", 0) or 0)
+    if max_workers > 0:
+        worker_rows = [r for r in worker_rows if r[0] <= max_workers]
+
+    if not worker_rows:
+        raise _cm.UsageError(f"回収対象のワーカーパスが見つかりません: {prefix_path}*")
+
+    dest_root = Path(args.dest).expanduser()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    path_filter = _cm._path_filter(args)
+    force = bool(getattr(args, "force", False))
+
+    collected_workers = 0
+    total_files = 0
+    for _idx, label, w_path, head_ver in worker_rows:
+        if head_ver <= 0:
+            print(
+                f"[dfscli] collect: {label} ({w_path}) はまだ書き込みがありません（スキップ）",
+                file=_cm.sys.stderr,
+            )
+            continue
+        w_remote = _dc.replace(
+            remote,
+            name=f"{remote.name}-{label}",
+            path=w_path,
+            key="",
+            workdir="",
+            read_only=True,
+        )
+        w_node = _cm.open_remote(w_remote, create=True)
+        w_dest = dest_root / label
+        ver, count = _pull_once(w_node, w_remote, "", w_dest, path_filter, force=force)
+        print(f"[dfscli] collect: {label} <- v{ver} | {count} ファイル -> {w_dest}")
+        collected_workers += 1
+        total_files += count
+
+    print(
+        f"[dfscli] collect OK | {collected_workers} workers, {total_files} files -> {dest_root}"
     )
     return 0
 
@@ -1019,10 +1198,87 @@ def cmd_pull(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_collect(args: argparse.Namespace) -> int:
+    """``share --workers N`` で各ワーカーが書き戻したサブツリーを一括回収する。"""
+    import dataclasses as _dc
+    import re as _re
+
+    store = _cm.RemoteStore()
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
+    remote = store.get(name)
+    base_wp = (getattr(args, "write_path", None) or sub or "out").strip().strip("/")
+    share_path = remote.path or (_cm.resolve_path(remote) if remote.key else "")
+    if not share_path:
+        raise _cm.UsageError(f"Remote {remote.name!r} にサブツリーパスがありません")
+
+    reg_client = _cm.cli_mod.RemoteRegistryClient(remote.registry_urls())
+    rows = reg_client.list_paths().get("paths", [])
+    prefix_path = f"{share_path.rstrip('/')}/{base_wp}-worker-"
+    worker_rows: List[Tuple[int, str, str, int]] = []
+    for row in rows:
+        p = str(row.get("path") or "")
+        if not p.startswith(prefix_path):
+            continue
+        tail = p[len(prefix_path) :]
+        if "/" in tail or not _re.fullmatch(r"\d+", tail):
+            continue
+        idx = int(tail)
+        head_ver = int(row.get("head_version") or 0)
+        worker_rows.append((idx, f"worker-{idx}", p, head_ver))
+
+    worker_rows.sort(key=lambda item: item[0])
+    max_workers = int(getattr(args, "workers", 0) or 0)
+    if max_workers > 0:
+        worker_rows = [r for r in worker_rows if r[0] <= max_workers]
+
+    if not worker_rows:
+        raise _cm.UsageError(f"回収対象のワーカーパスが見つかりません: {prefix_path}*")
+
+    dest_root = Path(args.dest).expanduser()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    path_filter = _cm._path_filter(args)
+    force = bool(getattr(args, "force", False))
+
+    collected_workers = 0
+    total_files = 0
+    for _idx, label, w_path, head_ver in worker_rows:
+        if head_ver <= 0:
+            print(
+                f"[dfscli] collect: {label} ({w_path}) はまだ書き込みがありません（スキップ）",
+                file=_cm.sys.stderr,
+            )
+            continue
+        w_remote = _dc.replace(
+            remote,
+            name=f"{remote.name}-{label}",
+            path=w_path,
+            key="",
+            workdir="",
+            read_only=True,
+        )
+        w_node = _cm.open_remote(w_remote, create=True)
+        w_dest = dest_root / label
+        ver, count = _pull_once(w_node, w_remote, "", w_dest, path_filter, force=force)
+        print(f"[dfscli] collect: {label} <- v{ver} | {count} ファイル -> {w_dest}")
+        collected_workers += 1
+        total_files += count
+
+    print(
+        f"[dfscli] collect OK | {collected_workers} workers, {total_files} files -> {dest_root}"
+    )
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     """リモートの指定パスとローカルディレクトリを比べる。"""
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     remote = store.get(name)
     prefix = _cm._norm_prefix(sub)
     node = _cm.open_remote(remote, create=True)
@@ -1062,7 +1318,10 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def cmd_about(args: argparse.Namespace) -> int:
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     remote = store.get(name)
     node = _cm.open_remote(remote, create=True)
     pin = node.l4.pin
@@ -1139,7 +1398,10 @@ def cmd_fs(args: argparse.Namespace) -> int:
 def cmd_mkdir(args: argparse.Namespace) -> int:
     """リモートにディレクトリを作る（空のディレクトリも版に残る）。"""
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     remote = store.get(name)
     _cm._require_writable(remote)
     sub = _cm._norm_prefix(sub)
@@ -1168,7 +1430,10 @@ def cmd_rm(args: argparse.Namespace) -> int:
     ディレクトリも版に残すため、消すか残すかを選べるようにしてある）。
     """
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     remote = store.get(name)
     _cm._require_writable(remote)
     sub = _cm._norm_prefix(sub)
@@ -1231,7 +1496,10 @@ def cmd_rm(args: argparse.Namespace) -> int:
 def cmd_rmdir(args: argparse.Namespace) -> int:
     """空のディレクトリを消す（中身があれば断る）。"""
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     remote = store.get(name)
     _cm._require_writable(remote)
     sub = _cm._norm_prefix(sub)
@@ -1267,7 +1535,10 @@ def cmd_rmdir(args: argparse.Namespace) -> int:
 def cmd_purge(args: argparse.Namespace) -> int:
     """指定パスの中身をすべて消す（ディレクトリ自身も消す）。"""
     store = _cm.RemoteStore()
-    name, sub = _cm.split_remote_spec(args.remote, args.remote_name)
+    raw_remote = args.remote
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
     remote = store.get(name)
     _cm._require_writable(remote)
     sub = _cm._norm_prefix(sub)

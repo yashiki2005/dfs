@@ -96,6 +96,7 @@ from .commands.transfer import (
     cmd_about,
     cmd_cat,
     cmd_check,
+    cmd_collect,
     cmd_copy,
     cmd_copyto,
     cmd_fs,
@@ -592,6 +593,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
                    help="除外する相対パターン（複数指定可、include より優先）")
     p.add_argument("-n", "--dry-run", action="store_true")
+    p.add_argument("--watch", action="store_true", help="ローカル変更を監視して自動 push し続ける")
+    p.add_argument("--poll", type=float, default=5.0, help="--watch 時のポーリング間隔（秒、既定 5）")
+    p.add_argument("--debounce", type=float, default=1.0, help="--watch 時の変更確定待ち時間（秒、既定 1）")
     p.set_defaults(func=cmd_sync)
 
     p = sub.add_parser("pull", help="リモートをローカルディレクトリへ取り出す")
@@ -645,7 +649,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_share.add_argument("--write-epoch", type=int, help="一時書き手委譲の epoch（省略時は自動 +1）")
     p_share.add_argument("--candidacy", action="store_true", help="join 時に /v1/candidacy で primary を再解決する")
     p_share.add_argument("--poll", type=int, default=30, help="自動同期のポーリング間隔（秒）")
+    p_share.add_argument("--workers", type=int, default=0, help="並列ワーカー数（1 以上で <write-path>-worker-1..N の個別トークンを発行）")
     p_share.set_defaults(func=cmd_share)
+
+    p_collect = sub.add_parser(
+        "collect",
+        help="share --workers N で各ワーカーが書き戻した出力ディレクトリを一括回収する",
+    )
+    p_collect.add_argument("remote", help="親リモート名（例: local）")
+    p_collect.add_argument("dest", help="回収先ローカルディレクトリ")
+    p_collect.add_argument("--write-path", default="out", help="ベースの出力パス名（既定: out）")
+    p_collect.add_argument("--workers", type=int, default=0, help="回収する最大ワーカー番号（0 で全件）")
+    p_collect.add_argument("--force", action="store_true", help="キャッシュと同じ版でも取り直す")
+    p_collect.add_argument("--include", action="append", default=[], metavar="PATTERN", help="含める相対パターン")
+    p_collect.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="除外する相対パターン")
+    p_collect.set_defaults(func=cmd_collect)
 
     p_join = sub.add_parser(
         "join",

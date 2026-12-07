@@ -12,6 +12,8 @@
 
 - オンデマンド遅延フェッチ FUSE マウント（`dfs mount --lazy` / `dfscli mount --lazy`）を追加（メタデータのみで即座にマウントし、メモリ＋ディスクの 2 段 LRU キャッシュ・Singleflight 重複排除・適応的シーケンシャル先読み・書き込み時の CoW オーバーレイ＋Copy-up＋差分マニフェスト push に対応）
 - `dfs` 統合 CLI と `dfscli` の両方に `--cache-size`（`512M`, `2G`, `0`=無制限等）・`--cache-dir`・`--prefetch` オプションを追加（`dfs mount` での `--allow-other` / `--debug` / `--backend` 転送にも対応）
+- 送信側の自動変更監視＆デバウンス付き自動 push（`dfs push --watch` / `dfscli sync --watch`、`--poll` / `--debounce` 指定可）を追加
+- 複数ワーカー向けの並列書き戻しトークン一括発行（`dfs share --workers N` / `dfscli share --workers N`）と出力一括回収（`dfs collect` / `dfscli collect`）を追加
 
 ## [0.1.0] - 2026-11-15
 

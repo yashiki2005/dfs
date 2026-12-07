@@ -183,6 +183,12 @@ def _cmd_push(args: argparse.Namespace) -> int:
         argv.append("--dry-run")
     if args.delete:
         argv.append("--delete")
+    if args.watch:
+        argv.append("--watch")
+    if args.poll is not None:
+        argv.extend(["--poll", str(args.poll)])
+    if args.debounce is not None:
+        argv.extend(["--debounce", str(args.debounce)])
     return int(cli_main.main(argv) or 0)
 
 
@@ -212,8 +218,29 @@ def _cmd_share(args: argparse.Namespace) -> int:
         argv.extend(["--name", args.name])
     if args.write_path:
         argv.extend(["--write-path", args.write_path])
+    if args.workers:
+        argv.extend(["--workers", str(args.workers)])
     if args.token_only:
         argv.append("--token-only")
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_collect(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    if args.dest is None:
+        remote = "local"
+        dest = args.remote
+    else:
+        remote = args.remote
+        dest = args.dest
+    argv = ["collect", remote, dest]
+    if args.write_path:
+        argv.extend(["--write-path", args.write_path])
+    if args.workers is not None:
+        argv.extend(["--workers", str(args.workers)])
+    if args.force:
+        argv.append("--force")
     return int(cli_main.main(argv) or 0)
 
 
@@ -331,6 +358,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-n", "--dry-run", action="store_true", help="Show planned changes only")
     p.add_argument("--delete", action="store_true", help="Delete remote files missing locally")
     p.add_argument("--no-hub", action="store_true", help="Disable automatic join to yashiki.top if auto-starting")
+    p.add_argument("--watch", action="store_true", help="Watch local directory and auto-push changes")
+    p.add_argument("--poll", type=float, default=None, help="Polling interval in seconds for --watch")
+    p.add_argument("--debounce", type=float, default=None, help="Debounce delay in seconds for --watch")
     p.set_defaults(func=_cmd_push)
 
     p = sub.add_parser("pull", help="Pull files from a remote into a local directory")
@@ -346,8 +376,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("remote", nargs="?", default="local", help="Remote name (default: local)")
     p.add_argument("--name", help="Remote name on the target machine")
     p.add_argument("--write-path", help="Allow scoped write-back to this subpath (e.g. out)")
+    p.add_argument("--workers", type=int, default=0, help="Generate scoped write-back tokens for N parallel workers")
     p.add_argument("--token-only", action="store_true", help="Print only the invite token")
     p.set_defaults(func=_cmd_share)
+
+    p = sub.add_parser("collect", help="Collect outputs written back by --workers N")
+    p.add_argument("remote", help="Parent remote name (or dest directory if using default 'local')")
+    p.add_argument("dest", nargs="?", default=None, help="Local destination directory")
+    p.add_argument("--write-path", default="out", help="Base write-path prefix (default: out)")
+    p.add_argument("--workers", type=int, default=None, help="Max worker index to collect")
+    p.add_argument("--force", action="store_true", help="Re-download even if cached version matches")
+    p.set_defaults(func=_cmd_collect)
 
     p = sub.add_parser("join", help="Join from an invite token or registry URL")
     p.add_argument("target", help="Invite token (dfs-ro-v1:.../dfs-rw-v1:...) or registry URL")

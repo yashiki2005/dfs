@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - On-demand lazy-fetch FUSE mount (`dfs mount --lazy` / `dfscli mount --lazy`) with metadata-only startup, two-tier LRU chunk cache (memory + disk), singleflight deduplication, adaptive sequential prefetching, and CoW overlay writes with differential manifest push (`copy-up` + `push_overlay`)
 - Lazy mount configuration options on both `dfs` and `dfscli`: `--cache-size` (e.g., `512M`, `2G`, `0` for unlimited), `--cache-dir`, `--prefetch`, plus forwarding `--allow-other`, `--debug`, and `--backend` in `dfs mount`
+- Automatic local watch & debounced push (`dfs push --watch` / `dfscli sync --watch` with `--poll` and `--debounce`)
+- Multi-worker scoped sharing and output collection (`dfs share --workers N` / `dfs collect` and `dfscli share --workers N` / `dfscli collect`)
 
 ## [0.1.0] - 2026-11-15
 

@@ -741,14 +741,37 @@ def cmd_candidacy(args: argparse.Namespace) -> int:
 
 def cmd_share(args: argparse.Namespace) -> int:
     """RunPod 等向けの 1 行ブートストラップコマンドを簡潔に発行する。"""
+    import types as _types
+
     store = _cm.RemoteStore()
     remote = store.get(args.remote)
-    token = _cm._create_invite_token(args, remote)
-    if getattr(args, "token_only", False):
-        print(token)
-        return 0
+    workers = int(getattr(args, "workers", 0) or 0)
     bootstrap_url = getattr(args, "bootstrap_url", None) or _cm._default_bootstrap_url(remote)
-    print(f"curl -sSL {shlex.quote(bootstrap_url)} | bash -s -- {shlex.quote(token)}")
+    token_only = bool(getattr(args, "token_only", False))
+
+    if workers <= 0:
+        token = _cm._create_invite_token(args, remote)
+        if token_only:
+            print(token)
+            return 0
+        print(f"curl -sSL {shlex.quote(bootstrap_url)} | bash -s -- {shlex.quote(token)}")
+        return 0
+
+    base_wp = (getattr(args, "write_path", None) or "out").strip().strip("/")
+    base_wn = getattr(args, "write_name", None)
+    base_name = getattr(args, "name", None) or remote.name
+    for idx in range(1, workers + 1):
+        w_args = _types.SimpleNamespace(**vars(args))
+        w_args.write_path = f"{base_wp}-worker-{idx}"
+        w_args.write_name = (
+            f"{base_wn}-worker-{idx}" if base_wn else f"{base_name}-out-worker-{idx}"
+        )
+        token = _cm._create_invite_token(w_args, remote)
+        print(f"# [worker-{idx}] write_path={w_args.write_path}")
+        if token_only:
+            print(token)
+        else:
+            print(f"curl -sSL {shlex.quote(bootstrap_url)} | bash -s -- {shlex.quote(token)}")
     return 0
 
 
