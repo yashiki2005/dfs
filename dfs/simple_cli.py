@@ -157,6 +157,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
     argv = ["status"]
     if args.name:
         argv.append(args.name)
+    if args.watch:
+        argv.append("--watch")
+    if args.poll is not None:
+        argv.extend(["--poll", str(args.poll)])
     return int(svc_mod.main(argv) or 0)
 
 
@@ -189,6 +193,10 @@ def _cmd_push(args: argparse.Namespace) -> int:
         argv.extend(["--poll", str(args.poll)])
     if args.debounce is not None:
         argv.extend(["--debounce", str(args.debounce)])
+    if args.no_ignore:
+        argv.append("--no-ignore")
+    if args.chunking:
+        argv.extend(["--chunking", args.chunking])
     return int(cli_main.main(argv) or 0)
 
 
@@ -241,6 +249,133 @@ def _cmd_collect(args: argparse.Namespace) -> int:
         argv.extend(["--workers", str(args.workers)])
     if args.force:
         argv.append("--force")
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["diff", args.source]
+    if args.target:
+        argv.append(_normalize_remote_target(args.target) if args.v1 is None else args.target)
+    if args.v1 is not None:
+        argv.extend(["--v1", str(args.v1)])
+    if args.v2 is not None:
+        argv.extend(["--v2", str(args.v2)])
+    if args.no_ignore:
+        argv.append("--no-ignore")
+    if args.json:
+        argv.append("--json")
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["gc", args.remote]
+    if args.keep_last is not None:
+        argv.extend(["--keep-last", str(args.keep_last)])
+    if args.keep_snapshots is not None:
+        argv.extend(["--keep-snapshots", str(args.keep_snapshots)])
+    if args.cache_size:
+        argv.extend(["--cache-size", args.cache_size])
+    if args.ost_dir:
+        argv.extend(["--ost-dir", args.ost_dir])
+    if args.dry_run:
+        argv.append("--dry-run")
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_revoke(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["revoke", args.remote, "--write-path", args.write_path]
+    if args.root_key:
+        argv.extend(["--root-key", args.root_key])
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_rotate(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["rotate", args.remote]
+    if args.new_secret:
+        argv.extend(["--new-secret", args.new_secret])
+    if args.rotate_key:
+        argv.append("--rotate-key")
+    if args.root_key:
+        argv.extend(["--root-key", args.root_key])
+    if args.no_repush:
+        argv.append("--no-repush")
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["restore", _normalize_remote_target(args.src), args.dest]
+    if args.version is not None:
+        argv.extend(["--version", str(args.version)])
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_find(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["find", _normalize_remote_target(args.remote)]
+    if args.name:
+        argv.extend(["--name", args.name])
+    if args.type:
+        argv.extend(["--type", args.type])
+    if args.ext:
+        argv.extend(["--ext", args.ext])
+    if args.min_size:
+        argv.extend(["--min-size", args.min_size])
+    if args.max_size:
+        argv.extend(["--max-size", args.max_size])
+    if args.json:
+        argv.append("--json")
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["gc", args.remote]
+    if args.keep_last is not None:
+        argv.extend(["--keep-last", str(args.keep_last)])
+    if args.keep_snapshots is not None:
+        argv.extend(["--keep-snapshots", str(args.keep_snapshots)])
+    if args.cache_size:
+        argv.extend(["--cache-size", args.cache_size])
+    if args.ost_dir:
+        argv.extend(["--ost-dir", args.ost_dir])
+    if args.dry_run:
+        argv.append("--dry-run")
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_revoke(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["revoke", args.remote, "--write-path", args.write_path]
+    if args.root_key:
+        argv.extend(["--root-key", args.root_key])
+    return int(cli_main.main(argv) or 0)
+
+
+def _cmd_rotate(args: argparse.Namespace) -> int:
+    from . import cli_main
+
+    argv = ["rotate", args.remote]
+    if args.new_secret:
+        argv.extend(["--new-secret", args.new_secret])
+    if args.rotate_key:
+        argv.append("--rotate-key")
+    if args.root_key:
+        argv.extend(["--root-key", args.root_key])
+    if args.no_repush:
+        argv.append("--no-repush")
     return int(cli_main.main(argv) or 0)
 
 
@@ -350,6 +485,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="Show local server status")
     p.add_argument("name", nargs="?", default=None, help="Service name")
+    p.add_argument("--watch", action="store_true", help="Continuously refresh status")
+    p.add_argument("--poll", type=float, default=None, help="Polling interval in seconds for --watch")
     p.set_defaults(func=_cmd_status)
 
     p = sub.add_parser("push", help="Sync a local file/directory to a remote (auto-starts 'local')")
@@ -361,6 +498,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--watch", action="store_true", help="Watch local directory and auto-push changes")
     p.add_argument("--poll", type=float, default=None, help="Polling interval in seconds for --watch")
     p.add_argument("--debounce", type=float, default=None, help="Debounce delay in seconds for --watch")
+    p.add_argument("--no-ignore", action="store_true", help="Ignore .dfsignore rules")
+    p.add_argument("--chunking", choices=["fixed", "cdc"], default=None, help="Chunking mode (fixed or cdc)")
     p.set_defaults(func=_cmd_push)
 
     p = sub.add_parser("pull", help="Pull files from a remote into a local directory")
@@ -387,6 +526,54 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=None, help="Max worker index to collect")
     p.add_argument("--force", action="store_true", help="Re-download even if cached version matches")
     p.set_defaults(func=_cmd_collect)
+
+    p = sub.add_parser("diff", help="Show differences between local dir and remote, or two versions")
+    p.add_argument("source", help="Local directory (or remote:path when --v1 is used)")
+    p.add_argument("target", nargs="?", default=None, help="Target remote:path (default: local:)")
+    p.add_argument("--v1", type=int, default=None, help="First version number")
+    p.add_argument("--v2", type=int, default=None, help="Second version number")
+    p.add_argument("--no-ignore", action="store_true", help="Ignore .dfsignore rules")
+    p.add_argument("--json", action="store_true", help="Output JSON")
+    p.set_defaults(func=_cmd_diff)
+
+    p = sub.add_parser("restore", help="Restore a specific file or directory from a version")
+    p.add_argument("src", help="Remote path (e.g. local:model.pt)")
+    p.add_argument("dest", help="Local destination path")
+    p.add_argument("--version", type=int, default=None, help="Version number (default: latest)")
+    p.set_defaults(func=_cmd_restore)
+
+    p = sub.add_parser("find", help="Search decrypted remote tree client-side")
+    p.add_argument("remote", nargs="?", default=None, help="Remote path (default: local:)")
+    p.add_argument("--name", help="Glob pattern for filename or path")
+    p.add_argument("--type", choices=["f", "d"], default=None, help="Entry type (f=file, d=dir)")
+    p.add_argument("--ext", help="Filter by extension")
+    p.add_argument("--min-size", help="Minimum file size (e.g. 10M)")
+    p.add_argument("--max-size", help="Maximum file size (e.g. 1G)")
+    p.add_argument("--json", action="store_true", help="Output JSON")
+    p.set_defaults(func=_cmd_find)
+
+    p = sub.add_parser("gc", help="Garbage-collect old snapshots, cache, and unreferenced OST chunks")
+    p.add_argument("remote", nargs="?", default="local", help="Remote name (default: local)")
+    p.add_argument("--keep-last", type=int, default=None, help="Number of recent versions to keep")
+    p.add_argument("--keep-snapshots", type=int, default=None, help="Number of local snapshots to keep")
+    p.add_argument("--cache-size", default=None, help="Max lazy cache size (e.g. 1G)")
+    p.add_argument("--ost-dir", default=None, help="Local L3 OST chunk directory")
+    p.add_argument("-n", "--dry-run", action="store_true", help="Show what would be freed without deleting")
+    p.set_defaults(func=_cmd_gc)
+
+    p = sub.add_parser("revoke", help="Revoke a delegated write-path / ephemeral worker key")
+    p.add_argument("remote", help="Parent remote name")
+    p.add_argument("--write-path", required=True, help="Subpath to revoke (e.g. out, out-worker-1)")
+    p.add_argument("--root-key", help="Parent/root signing key")
+    p.set_defaults(func=_cmd_revoke)
+
+    p = sub.add_parser("rotate", help="Rotate tree_secret and optionally writer key")
+    p.add_argument("remote", help="Remote name")
+    p.add_argument("--new-secret", help="New tree_secret (auto-generated if omitted)")
+    p.add_argument("--rotate-key", action="store_true", help="Also rotate writer Ed25519 key")
+    p.add_argument("--root-key", help="Parent/root signing key for --rotate-key")
+    p.add_argument("--no-repush", action="store_true", help="Skip re-encrypting and pushing current tree")
+    p.set_defaults(func=_cmd_rotate)
 
     p = sub.add_parser("join", help="Join from an invite token or registry URL")
     p.add_argument("target", help="Invite token (dfs-ro-v1:.../dfs-rw-v1:...) or registry URL")

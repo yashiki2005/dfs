@@ -972,10 +972,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
     remote = store.get(name)
     _cm._require_writable(remote)
     prefix = _cm._norm_prefix(sub)
-    path_filter = _cm._path_filter(args)
     src_dir = Path(args.src)
+    path_filter = _cm._path_filter(args, src_root=src_dir)
 
     node = _cm.open_remote(remote, create=True)
+    if getattr(args, "chunking", None):
+        node.builder.chunking = str(args.chunking)
     _sync_once(
         node,
         remote,
@@ -1585,4 +1587,273 @@ def cmd_touch(args: argparse.Namespace) -> int:
     remote = store.get(name)
     node = _cm.open_remote(remote, create=True)
     print(f"[dfscli] 初期化しました: {node.clayfs.mount_root}")
+    return 0
+
+
+def _tree_file_map(
+    node: _cm.DFSNode,
+    prefix: str,
+    version: Optional[int] = None,
+) -> Tuple[int, Dict[str, Dict[str, Any]]]:
+    """指定版（または最新）のファイル一覧を ``rel_path -> row`` で返す。"""
+    if version is None:
+        head = node.l4.sync_head(node.registry)
+        if head is None:
+            return 0, {}
+    else:
+        head, _del, _loc = node.l4.resolve_verified(node.registry, version=int(version))
+        if head is None:
+            raise _cm.UsageError(f"指定の版が見つかりません: v{version}")
+    node.refresh_read_ost()
+    p = head["payload"]
+    root_store = getattr(node, "root_store", None) or getattr(node.read_builder, "root_store", None)
+    with node.read_ost.session():
+        rows = node.read_builder.list_tree(
+            p["root_plain_id"], p["root_wire_id"], root_store=root_store
+        )
+    files: Dict[str, Dict[str, Any]] = {}
+    pfx = f"{prefix}/" if prefix else ""
+    for row in rows:
+        if row.get("type") != "file":
+            continue
+        rpath = str(row.get("path") or "")
+        if pfx:
+            if not rpath.startswith(pfx):
+                continue
+            rel = rpath[len(pfx) :]
+        else:
+            rel = rpath
+        if rel:
+            files[rel] = row
+    return int(p["version"]), files
+
+
+def _local_plain_ids(node: _cm.DFSNode, path: Path) -> List[str]:
+    """ローカルファイルをデフォルトチャンク単位で分割した ``plain_id`` 列を返す。"""
+    ids: List[str] = []
+    with path.open("rb") as f:
+        for raw in node.builder._iter_source_chunks(f):
+            ids.append(node.crypto.compute_plain_id(raw).hex())
+    return ids
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    """ローカルとリモート、または任意の 2 版間のファイル差分を表示する。"""
+    import json as _json
+
+    store = _cm.RemoteStore()
+    v1_arg = getattr(args, "v1", None)
+    v2_arg = getattr(args, "v2", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if v1_arg is not None:
+        raw_remote = args.source
+        if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+            raw_remote = f"{raw_remote}:"
+        name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
+        remote = store.get(name)
+        prefix = _cm._norm_prefix(sub)
+        node = _cm.open_remote(remote, create=True)
+        ver1, map1 = _tree_file_map(node, prefix, version=int(v1_arg))
+        ver2, map2 = _tree_file_map(node, prefix, version=int(v2_arg) if v2_arg is not None else None)
+
+        added: List[Dict[str, Any]] = []
+        deleted: List[Dict[str, Any]] = []
+        modified: List[Dict[str, Any]] = []
+        for path in sorted(set(map1) | set(map2)):
+            r1 = map1.get(path)
+            r2 = map2.get(path)
+            if r1 is None and r2 is not None:
+                added.append({"path": path, "size": int(r2.get("size", 0))})
+            elif r2 is None and r1 is not None:
+                deleted.append({"path": path, "size": int(r1.get("size", 0))})
+            elif r1 is not None and r2 is not None:
+                c1 = [c.get("plain_id") for c in (r1.get("chunks") or [])]
+                c2 = [c.get("plain_id") for c in (r2.get("chunks") or [])]
+                if int(r1.get("size", 0)) != int(r2.get("size", 0)) or c1 != c2:
+                    modified.append({
+                        "path": path,
+                        "old_size": int(r1.get("size", 0)),
+                        "new_size": int(r2.get("size", 0)),
+                    })
+        if as_json:
+            print(_json.dumps({"v1": ver1, "v2": ver2, "added": added, "modified": modified, "deleted": deleted}, ensure_ascii=False, indent=2))
+            return 0
+        print(f"diff v{ver1} -> v{ver2} ({remote.name}:{prefix})")
+        for item in added:
+            print(f"+ {item['path']} ({item['size']} B)")
+        for item in modified:
+            print(f"~ {item['path']} ({item['old_size']} B -> {item['new_size']} B)")
+        for item in deleted:
+            print(f"- {item['path']} ({item['size']} B)")
+        print(f"summary: +{len(added)} ~{len(modified)} -{len(deleted)}")
+        return 0
+
+    src_dir = Path(args.source).expanduser()
+    raw_target = getattr(args, "target", None) or "local:"
+    if not args.remote_name and ":" not in raw_target and not raw_target.startswith("dfs://"):
+        raw_target = f"{raw_target}:"
+    name, sub = _cm.split_remote_spec(raw_target, args.remote_name)
+    remote = store.get(name)
+    prefix = _cm._norm_prefix(sub)
+    node = _cm.open_remote(remote, create=True)
+    path_filter = _cm._path_filter(args, src_root=src_dir)
+    local_map = _cm._filter_local(_cm._collect_local(src_dir), path_filter)
+    ver, remote_map = _tree_file_map(node, prefix, version=None)
+
+    added = []
+    deleted = []
+    modified = []
+    for path in sorted(set(local_map) | set(remote_map)):
+        if not path_filter.allows(path):
+            continue
+        lp = local_map.get(path)
+        rr = remote_map.get(path)
+        if rr is None and lp is not None:
+            added.append({"path": path, "size": lp.stat().st_size})
+        elif lp is None and rr is not None:
+            deleted.append({"path": path, "size": int(rr.get("size", 0))})
+        elif lp is not None and rr is not None:
+            lsize = lp.stat().st_size
+            rsize = int(rr.get("size", 0))
+            if lsize != rsize:
+                modified.append({"path": path, "remote_size": rsize, "local_size": lsize})
+            else:
+                r_pids = [c.get("plain_id") for c in (rr.get("chunks") or [])]
+                l_pids = _local_plain_ids(node, lp)
+                if l_pids != r_pids:
+                    modified.append({"path": path, "remote_size": rsize, "local_size": lsize})
+
+    if as_json:
+        print(_json.dumps({"remote_version": ver, "added": added, "modified": modified, "deleted": deleted}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"diff {src_dir} vs {remote.name}:{prefix} (v{ver})")
+    for item in added:
+        print(f"+ {item['path']} ({item['size']} B)")
+    for item in modified:
+        print(f"~ {item['path']} ({item['remote_size']} B -> {item['local_size']} B)")
+    for item in deleted:
+        print(f"- {item['path']} ({item['size']} B)")
+    print(f"summary: +{len(added)} ~{len(modified)} -{len(deleted)}")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    """指定版（または最新版）から特定ファイル・ディレクトリだけをピンポイント復元する。"""
+    store = _cm.RemoteStore()
+    raw_remote = args.src
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
+    remote = store.get(name)
+    prefix = _cm._norm_prefix(sub)
+    node = _cm.open_remote(remote, create=True)
+    version = getattr(args, "version", None)
+    if version is None:
+        head = node.l4.sync_head(node.registry)
+        if head is None:
+            raise _cm.UsageError(f"リモート {remote.name!r} に版がありません")
+    else:
+        head, _del, _loc = node.l4.resolve_verified(node.registry, version=int(version))
+        if head is None:
+            raise _cm.UsageError(f"指定の版が見つかりません: v{version}")
+
+    node.refresh_read_ost()
+    p = head["payload"]
+    root_pid = p["root_plain_id"]
+    root_wid = p["root_wire_id"]
+    ver_num = int(p["version"])
+    root_store = getattr(node, "root_store", None) or getattr(node.read_builder, "root_store", None)
+
+    with node.read_ost.session():
+        entries = node.read_builder.list_tree(root_pid, root_wid, root_store=root_store)
+
+    file_entries = [e for e in entries if e.get("type") == "file"]
+    dest = Path(args.dest).expanduser()
+    exact = next((e for e in file_entries if e["path"] == prefix), None)
+    if exact is not None:
+        target = (dest / Path(prefix).name) if dest.is_dir() else dest
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with node.read_ost.session():
+            with target.open("wb") as out:
+                for chunk in node.read_builder.iter_remote_file(root_pid, root_wid, prefix, root_store=root_store):
+                    out.write(chunk)
+        print(f"[dfscli] restore OK <- v{ver_num} | {prefix} -> {target}")
+        return 0
+
+    pfx = f"{prefix}/" if prefix else ""
+    targets = [e["path"] for e in file_entries if not pfx or e["path"].startswith(pfx)]
+    if not targets:
+        raise _cm.UsageError(f"復元対象が見つかりません: {remote.name}:{prefix} (v{ver_num})")
+
+    dest.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with node.read_ost.session():
+        for rpath in targets:
+            rel = rpath[len(pfx) :] if pfx else rpath
+            out_path = _cm.safe_target(dest, rel, create_parents=True)
+            with out_path.open("wb") as out:
+                for chunk in node.read_builder.iter_remote_file(root_pid, root_wid, rpath, root_store=root_store):
+                    out.write(chunk)
+            count += 1
+    print(f"[dfscli] restore OK <- v{ver_num} | {count} ファイル -> {dest}")
+    return 0
+
+
+def cmd_find(args: argparse.Namespace) -> int:
+    """手元の復号済みマニフェスト上でファイル名・サイズ・種別を検索する（サーバーに平文を見せない）。"""
+    import json as _json
+    from fnmatch import fnmatchcase as _fnmatch
+    from dfs.lazy_mount import parse_byte_size
+
+    store = _cm.RemoteStore()
+    raw_remote = getattr(args, "remote", None) or "local:"
+    if not args.remote_name and ":" not in raw_remote and not raw_remote.startswith("dfs://"):
+        raw_remote = f"{raw_remote}:"
+    name, sub = _cm.split_remote_spec(raw_remote, args.remote_name)
+    remote = store.get(name)
+    prefix = _cm._norm_prefix(sub)
+    node = _cm.open_remote(remote, create=True)
+    entries = node.list_remote()
+
+    min_size = parse_byte_size(args.min_size) if getattr(args, "min_size", None) else None
+    max_size = parse_byte_size(args.max_size) if getattr(args, "max_size", None) else None
+    want_type = getattr(args, "type", None)
+    name_pat = getattr(args, "name", None)
+    ext = getattr(args, "ext", None)
+    if ext:
+        ext = ext if ext.startswith(".") else f".{ext}"
+        ext = ext.lower()
+
+    pfx = f"{prefix}/" if prefix else ""
+    matches: List[Dict[str, Any]] = []
+    for row in entries:
+        rpath = str(row.get("path") or "")
+        if pfx and rpath != prefix and not rpath.startswith(pfx):
+            continue
+        etype = row.get("type")
+        if want_type == "f" and etype != "file":
+            continue
+        if want_type == "d" and etype != "dir":
+            continue
+        bname = rpath.rsplit("/", 1)[-1]
+        if name_pat and not (_fnmatch(bname, name_pat) or _fnmatch(rpath, name_pat)):
+            continue
+        if ext and not bname.lower().endswith(ext):
+            continue
+        size = int(row.get("size", 0)) if etype == "file" else 0
+        if min_size is not None and (etype != "file" or size < min_size):
+            continue
+        if max_size is not None and (etype != "file" or size > max_size):
+            continue
+        matches.append({"path": rpath, "type": etype, "size": size})
+
+    if getattr(args, "json", False):
+        print(_json.dumps(matches, ensure_ascii=False, indent=2))
+        return 0
+    for item in matches:
+        if item["type"] == "dir":
+            print(f"{item['path']}/")
+        else:
+            print(f"{item['path']}\t{item['size']} B")
     return 0

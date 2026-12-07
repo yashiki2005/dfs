@@ -80,10 +80,13 @@ from .commands.remote import (
     cmd_config,
     cmd_delegate,
     cmd_discover,
+    cmd_gc,
     cmd_invite,
     cmd_join,
     cmd_listremotes,
     cmd_quit,
+    cmd_revoke,
+    cmd_rotate,
     cmd_share,
     default_subtree_name,
 )
@@ -99,6 +102,8 @@ from .commands.transfer import (
     cmd_collect,
     cmd_copy,
     cmd_copyto,
+    cmd_diff,
+    cmd_find,
     cmd_fs,
     cmd_history,
     cmd_import,
@@ -112,6 +117,7 @@ from .commands.transfer import (
     cmd_mv,
     cmd_pull,
     cmd_purge,
+    cmd_restore,
     cmd_rm,
     cmd_rmdir,
     cmd_size,
@@ -593,6 +599,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
                    help="除外する相対パターン（複数指定可、include より優先）")
     p.add_argument("-n", "--dry-run", action="store_true")
+    p.add_argument("--no-ignore", action="store_true", help=".dfsignore を無視して同期する")
+    p.add_argument("--chunking", choices=["fixed", "cdc"], default=None, help="チャンク分割方式（fixed / cdc）")
     p.add_argument("--watch", action="store_true", help="ローカル変更を監視して自動 push し続ける")
     p.add_argument("--poll", type=float, default=5.0, help="--watch 時のポーリング間隔（秒、既定 5）")
     p.add_argument("--debounce", type=float, default=1.0, help="--watch 時の変更確定待ち時間（秒、既定 1）")
@@ -664,6 +672,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_collect.add_argument("--include", action="append", default=[], metavar="PATTERN", help="含める相対パターン")
     p_collect.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="除外する相対パターン")
     p_collect.set_defaults(func=cmd_collect)
+
+    p_diff = sub.add_parser("diff", help="ローカルとリモート、または過去版同士の差分を表示する")
+    p_diff.add_argument("source", help="ローカルディレクトリ（または --v1 指定時は remote:path）")
+    p_diff.add_argument("target", nargs="?", default=None, help="比較先 remote:path（既定: local:）")
+    p_diff.add_argument("--v1", type=int, default=None, help="比較元の版番号")
+    p_diff.add_argument("--v2", type=int, default=None, help="比較先の版番号（省略時は最新版）")
+    p_diff.add_argument("--include", action="append", default=[], metavar="PATTERN", help="含める相対パターン")
+    p_diff.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="除外する相対パターン")
+    p_diff.add_argument("--no-ignore", action="store_true", help=".dfsignore を無視する")
+    p_diff.add_argument("--json", action="store_true", help="JSON で出力する")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_restore = sub.add_parser("restore", help="指定版から特定ファイルまたはディレクトリだけを復元する")
+    p_restore.add_argument("src", help="remote:path")
+    p_restore.add_argument("dest", help="ローカルの保存先パス")
+    p_restore.add_argument("--version", type=int, default=None, help="復元する版番号（省略時は最新版）")
+    p_restore.set_defaults(func=cmd_restore)
+
+    p_find = sub.add_parser("find", help="クライアント側で復号済みツリーからファイルを検索する")
+    p_find.add_argument("remote", nargs="?", default="local:", help="remote:path（既定: local:）")
+    p_find.add_argument("--name", help="ファイル名 / パスの glob パターン（例: '*.pt'）")
+    p_find.add_argument("--type", choices=["f", "d"], default=None, help="種別（f=ファイル, d=ディレクトリ）")
+    p_find.add_argument("--ext", help="拡張子で絞り込む（例: .safetensors）")
+    p_find.add_argument("--min-size", help="最小サイズ（例: 10M）")
+    p_find.add_argument("--max-size", help="最大サイズ（例: 1G）")
+    p_find.add_argument("--json", action="store_true", help="JSON で出力する")
+    p_find.set_defaults(func=cmd_find)
+
+    p_gc = sub.add_parser("gc", help="ローカルスナップショット・キャッシュ・未参照 L3 チャンクを回収する")
+    p_gc.add_argument("remote", nargs="?", default="local", help="リモート名（既定: local）")
+    p_gc.add_argument("--keep-last", type=int, default=5, help="チャンクを保持する最新バージョン数（既定: 5）")
+    p_gc.add_argument("--keep-snapshots", type=int, default=3, help="ローカルスナップショット保持数（既定: 3）")
+    p_gc.add_argument("--cache-size", default=None, help="遅延キャッシュの上限サイズ（例: 1G）")
+    p_gc.add_argument("--ost-dir", default=None, help="ローカル L3 OST チャンクディレクトリ")
+    p_gc.add_argument("-n", "--dry-run", action="store_true", help="削除せず対象だけ表示する")
+    p_gc.set_defaults(func=cmd_gc)
+
+    p_revoke = sub.add_parser("revoke", help="配布済みの一時ライター鍵・サブパス委譲を失効させる")
+    p_revoke.add_argument("remote", help="親リモート名（例: local）")
+    p_revoke.add_argument("--write-path", required=True, help="失効させるサブパス（例: out, out-worker-1）")
+    p_revoke.add_argument("--root-key", help="委譲署名用の親/root 秘密鍵")
+    p_revoke.set_defaults(func=cmd_revoke)
+
+    p_rotate = sub.add_parser("rotate", help="リモートの tree_secret やライター鍵をローテーションする")
+    p_rotate.add_argument("remote", help="リモート名")
+    p_rotate.add_argument("--new-secret", help="新しい tree_secret（省略時は自動生成）")
+    p_rotate.add_argument("--rotate-key", action="store_true", help="ライター鍵も新エポックへ切り替える")
+    p_rotate.add_argument("--root-key", help="--rotate-key 用の親/root 秘密鍵")
+    p_rotate.add_argument("--ttl-days", type=int, default=30, help="--rotate-key 時の有効期間（日、既定 30）")
+    p_rotate.add_argument("--no-repush", action="store_true", help="新シークレットでの再暗号化 push を行わない")
+    p_rotate.set_defaults(func=cmd_rotate)
 
     p_join = sub.add_parser(
         "join",

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Protocol
 from contextlib import contextmanager
 
+from .cdc import iter_cdc_chunks
 from .crypto import (
     EMPTY_SHA256,
     NS_L4_LOG,
@@ -329,6 +330,7 @@ class MerkleTreeBuilder:
         replicas: Optional[List[OSTClientProtocol]] = None,
         index_file: Optional[Path] = None,
         compression: str = "auto",
+        chunking: Optional[str] = None,
     ):
         self.crypto = crypto
         # 後方互換: ost は既定の OST を指す
@@ -348,6 +350,10 @@ class MerkleTreeBuilder:
         self.index_file = Path(index_file).expanduser() if index_file else None
         self.index_key = sha256_hex(self.crypto.address_secret)
         self.compression = normalize_policy(compression)
+        raw_chunking = (chunking or os.environ.get("DFS_CHUNKING", "fixed")).strip().lower()
+        if raw_chunking not in ("fixed", "cdc"):
+            raise ValueError(f"Unsupported chunking mode: {raw_chunking!r} (expected 'fixed' or 'cdc')")
+        self.chunking = raw_chunking
         if self.index_file is not None and index is None:
             self.index = SQLiteChunkIndex(self.index_file, self.index_key)
         self._closed = False
@@ -403,6 +409,25 @@ class MerkleTreeBuilder:
         sid = self.stripe_order[self._next_stripe % len(self.stripe_order)]
         self._next_stripe += 1
         return sid
+
+    def _iter_source_chunks(self, source: Any) -> Iterator[bytes]:
+        if self.chunking == "cdc":
+            yielded = False
+            for raw_chunk in iter_cdc_chunks(source):
+                yielded = True
+                yield raw_chunk
+            if not yielded:
+                yield b""
+            return
+        emitted = False
+        while True:
+            raw_chunk = source.read(FILE_CHUNK_BYTES)
+            if not raw_chunk and emitted:
+                break
+            emitted = True
+            yield raw_chunk
+            if len(raw_chunk) < FILE_CHUNK_BYTES:
+                break
 
     def _client(self, store_id: str) -> OSTClientProtocol:
         return self.stores.get(store_id, self.ost)
@@ -535,10 +560,7 @@ class MerkleTreeBuilder:
                         chunks: List[Dict[str, Any]] = []
                         offset = 0
                         with item.open("rb") as source:
-                            while True:
-                                raw_chunk = source.read(FILE_CHUNK_BYTES)
-                                if not raw_chunk and chunks:
-                                    break
+                            for raw_chunk in self._iter_source_chunks(source):
                                 pid, wid, sid, codec = _stage(raw_chunk, item_policy)
                                 chunk_entry = {
                                     "codec": codec,
@@ -550,8 +572,6 @@ class MerkleTreeBuilder:
                                 chunk_entry.update(_entry(sid))
                                 chunks.append(chunk_entry)
                                 offset += len(raw_chunk)
-                                if len(raw_chunk) < FILE_CHUNK_BYTES:
-                                    break
                         codecs = {chunk["codec"] for chunk in chunks}
                         codec = next(iter(codecs)) if len(codecs) == 1 else "mixed"
                         item_entry = {
@@ -842,10 +862,7 @@ class MerkleTreeBuilder:
                         chunks_out: List[Dict[str, Any]] = []
                         offset = 0
                         with item.open("rb") as source:
-                            while True:
-                                raw_chunk = source.read(FILE_CHUNK_BYTES)
-                                if not raw_chunk and chunks_out:
-                                    break
+                            for raw_chunk in self._iter_source_chunks(source):
                                 pid, wid, sid, codec = _stage(raw_chunk, item_policy)
                                 chunk_entry = {
                                     "codec": codec,
@@ -857,8 +874,6 @@ class MerkleTreeBuilder:
                                 chunk_entry.update(_entry(sid))
                                 chunks_out.append(chunk_entry)
                                 offset += len(raw_chunk)
-                                if len(raw_chunk) < FILE_CHUNK_BYTES:
-                                    break
                         codecs = {c["codec"] for c in chunks_out}
                         codec = next(iter(codecs)) if len(codecs) == 1 else "mixed"
                         item_entry = {

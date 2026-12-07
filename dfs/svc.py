@@ -1100,7 +1100,7 @@ def _fetch_runtime_status(registry_url: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def cmd_status(args: argparse.Namespace) -> int:
+def _print_status_once(args: argparse.Namespace) -> int:
     store = ServiceStore()
     s = store.get(_resolve_service_name(args))
     alive = s.is_running()
@@ -1186,6 +1186,23 @@ def cmd_status(args: argparse.Namespace) -> int:
         else:
             print("P2P Paths   : disabled")
     return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if not getattr(args, "watch", False):
+        return _print_status_once(args)
+
+    poll = max(0.5, float(getattr(args, "poll", 2.0) or 2.0))
+    try:
+        while True:
+            if not args.json:
+                print(f"\n--- {time.strftime('%H:%M:%S')} ---")
+            rc = _print_status_once(args)
+            time.sleep(poll)
+    except KeyboardInterrupt:
+        print("\n[dfssvc] status watch を終了します", file=sys.stderr)
+        return 0
+    return rc
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
@@ -1704,6 +1721,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="状態と接続情報を出す")
     _add_service_name_args(p)
+    p.add_argument("--watch", action="store_true", help="状態を定期的に再表示する")
+    p.add_argument("--poll", type=float, default=2.0, help="--watch 時の更新間隔（秒、既定 2）")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("stop", help="止める")

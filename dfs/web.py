@@ -766,6 +766,7 @@ def _render_html(nonce: str, remote_name: str, authenticated: bool, read_only: b
         <button id="tab-cli" class="tab-btn" type="button" role="tab" aria-selected="false">Web CLI</button>
       </div>
 
+      <div id="metrics-bar" class="status-bar"></div>
       <div id="status-bar" class="status-bar"></div>
 
       <div id="panel-files">
@@ -838,6 +839,7 @@ def _render_html(nonce: str, remote_name: str, authenticated: bool, read_only: b
     const loginView = document.getElementById("login-view");
     const appView = document.getElementById("app-view");
     const logoutBtn = document.getElementById("logout-btn");
+    const metricsBar = document.getElementById("metrics-bar");
     const statusBar = document.getElementById("status-bar");
     const fileListEl = document.getElementById("file-list");
     const crumbsEl = document.getElementById("crumbs");
@@ -852,6 +854,19 @@ def _render_html(nonce: str, remote_name: str, authenticated: bool, read_only: b
 
     function setStatus(msg) {{
       statusBar.textContent = msg || "";
+    }}
+
+    async function refreshMetrics() {{
+      if (!metricsBar) return;
+      try {{
+        const info = await apiJson("./api/info");
+        const st = info.status || {{}};
+        const ver = st.version != null ? ("v" + st.version) : "v0";
+        const files = st.total_files != null ? (st.total_files + " files") : "";
+        const dedup = st.dedup_ratio_pct != null ? ("dedup " + st.dedup_ratio_pct + "% saved") : "";
+        const tr = st.transport || "";
+        metricsBar.textContent = [ver, files, dedup, tr].filter(Boolean).join(" | ");
+      }} catch (_e) {{}}
     }}
 
     function fmtSize(n) {{
@@ -917,6 +932,7 @@ def _render_html(nonce: str, remote_name: str, authenticated: bool, read_only: b
 
     async function loadDir(pathStr) {{
       setStatus("読み込み中...");
+      refreshMetrics();
       try {{
         const data = await apiJson("./api/ls?path=" + encodeURIComponent(pathStr || ""));
         currentPath = data.path || "";
@@ -1539,12 +1555,14 @@ def make_web_handler(backend: DFSWebBackend, config: WebConfig):
 
             try:
                 if route == "/api/info":
+                    extra = backend._status_fn() if backend._status_fn else {}
                     self._send_json(
                         200,
                         {
                             "remote": config.remote_name,
                             "read_only": config.read_only,
                             "expires_at": config.expires_at,
+                            "status": extra,
                         },
                     )
                     return

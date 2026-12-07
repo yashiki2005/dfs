@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Lazy mount configuration options on both `dfs` and `dfscli`: `--cache-size` (e.g., `512M`, `2G`, `0` for unlimited), `--cache-dir`, `--prefetch`, plus forwarding `--allow-other`, `--debug`, and `--backend` in `dfs mount`
 - Automatic local watch & debounced push (`dfs push --watch` / `dfscli sync --watch` with `--poll` and `--debounce`)
 - Multi-worker scoped sharing and output collection (`dfs share --workers N` / `dfs collect` and `dfscli share --workers N` / `dfscli collect`)
+- Content-Defined Chunking (`--chunking cdc` / `DFS_CHUNKING=cdc` using FastCDC) and `.dfsignore` exclusion rules (`--no-ignore` to bypass)
+- Version and local diffing (`dfs diff`), targeted version restore (`dfs restore`), and client-side encrypted tree search (`dfs find`)
+- Garbage collection for snapshots, lazy caches, and unreferenced local OST chunks (`dfs gc`)
+- Key/secret rotation (`dfs rotate`) and immediate subpath delegation revocation (`dfs revoke`)
+- Continuous status monitoring (`dfs status --watch`) and Web UI transfer/dedup metrics (`/api/info`)
 
 ## [0.1.0] - 2026-11-15
 

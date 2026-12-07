@@ -54,11 +54,50 @@ def cmd_web(args: argparse.Namespace) -> int:
         return int(env["payload"]["version"])
 
     def _status_now() -> Dict[str, Any]:
-        return {
+        info: Dict[str, Any] = {
             "registry": remote.registry,
             "path": remote.path or "/",
             "workdir": str(node.clayfs.work_tree),
+            "version": int(node.l4.pin.version),
+            "ost_endpoints": list(node.ost_endpoints),
+            "bytes_sent": int(getattr(node.ost, "bytes_sent", 0)),
+            "bytes_received": int(getattr(node.read_ost, "bytes_received", 0)),
         }
+        reg_str = str(remote.registry or "")
+        if "relay" in reg_str or any("http" in ep for ep in node.ost_endpoints):
+            info["transport"] = "http/relay"
+        else:
+            info["transport"] = "direct-tls"
+        try:
+            entries = node.list_remote()
+            total_files = 0
+            total_logical = 0
+            seen_chunks: Dict[str, int] = {}
+            for row in entries:
+                if row.get("type") != "file":
+                    continue
+                total_files += 1
+                total_logical += int(row.get("size", 0))
+                for c in row.get("chunks") or []:
+                    pid = str(c.get("plain_id") or "")
+                    if pid and pid not in seen_chunks:
+                        seen_chunks[pid] = int(c.get("size") or 0)
+            unique_bytes = sum(seen_chunks.values())
+            saved_bytes = max(0, total_logical - unique_bytes)
+            dedup_pct = round((saved_bytes / total_logical) * 100.0, 1) if total_logical > 0 else 0.0
+            info.update(
+                {
+                    "total_files": total_files,
+                    "total_logical_bytes": total_logical,
+                    "unique_chunks": len(seen_chunks),
+                    "unique_logical_bytes": unique_bytes,
+                    "dedup_saved_bytes": saved_bytes,
+                    "dedup_ratio_pct": dedup_pct,
+                }
+            )
+        except Exception:
+            pass
+        return info
 
     backend = DFSWebBackend(
         work_tree=node.clayfs.work_tree,

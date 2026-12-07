@@ -14,6 +14,11 @@
 - `dfs` 統合 CLI と `dfscli` の両方に `--cache-size`（`512M`, `2G`, `0`=無制限等）・`--cache-dir`・`--prefetch` オプションを追加（`dfs mount` での `--allow-other` / `--debug` / `--backend` 転送にも対応）
 - 送信側の自動変更監視＆デバウンス付き自動 push（`dfs push --watch` / `dfscli sync --watch`、`--poll` / `--debounce` 指定可）を追加
 - 複数ワーカー向けの並列書き戻しトークン一括発行（`dfs share --workers N` / `dfscli share --workers N`）と出力一括回収（`dfs collect` / `dfscli collect`）を追加
+- FastCDC による可変長チャンク分割（`--chunking cdc` / `DFS_CHUNKING=cdc`）と `.dfsignore` 除外ルール（`--no-ignore` で無効化可）を追加
+- 版間／ローカル差分表示（`dfs diff`）、特定ファイル・ディレクトリの版指定復元（`dfs restore`）、クライアント側復号ツリー検索（`dfs find`）を追加
+- スナップショット・遅延キャッシュ・未参照ローカル OST チャンクのガベージコレクション（`dfs gc`）を追加
+- 一時委譲の即時失効（`dfs revoke`）と `tree_secret`／ライター鍵のローテーション＆再暗号化 push（`dfs rotate`）を追加
+- 稼働状態の継続監視（`dfs status --watch`）と Web UI での重複排除率・転送経路メトリクス表示を追加
 
 ## [0.1.0] - 2026-11-15
 

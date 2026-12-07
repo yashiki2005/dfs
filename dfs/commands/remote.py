@@ -1332,6 +1332,260 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gc(args: argparse.Namespace) -> int:
+    """ローカルスナップショット・遅延キャッシュ・未参照 L3 チャンクを回収する。"""
+    import re as _re
+    from dfs.lazy_mount import LazyChunkCache, parse_byte_size
+    from dfs.paths import cache_dir as _dfs_cache_dir
+
+    store = _cm.RemoteStore()
+    remote_name = (getattr(args, "remote", None) or "local").rstrip(":")
+    remote = store.get(remote_name)
+    node = _cm.open_remote(remote, create=True)
+    dry_run = bool(getattr(args, "dry_run", False))
+    keep_last = max(1, int(getattr(args, "keep_last", 5) or 5))
+    keep_snaps = max(0, int(getattr(args, "keep_snapshots", 3) or 3))
+
+    # 1. ローカル CoW スナップショットの整理
+    if not dry_run:
+        pruned_snaps = node.clayfs.prune_snapshots(keep=keep_snaps)
+        print(f"[dfscli] gc: ローカルスナップショット {pruned_snaps} 件を削除しました (keep={keep_snaps})")
+    else:
+        print(f"[dfscli] gc (dry-run): ローカルスナップショット保持上限 keep={keep_snaps}")
+
+    # 2. 遅延マウントキャッシュの整理
+    safe_name = _re.sub(r"[^A-Za-z0-9._-]+", "_", remote_name) or "default"
+    lazy_dir = _dfs_cache_dir() / "lazy" / safe_name
+    if lazy_dir.is_dir():
+        raw_cs = getattr(args, "cache_size", None)
+        if raw_cs is not None:
+            try:
+                max_b = parse_byte_size(raw_cs)
+            except ValueError as e:
+                raise _cm.UsageError(str(e)) from e
+            if not dry_run:
+                c = LazyChunkCache(lazy_dir, max_bytes=max_b)
+                print(f"[dfscli] gc: 遅延キャッシュ {lazy_dir} を {c.disk_bytes} B に整理しました")
+            else:
+                print(f"[dfscli] gc (dry-run): 遅延キャッシュ {lazy_dir} を上限 {max_b} B に整理予定")
+
+    # 3. ローカル L3 OST チャンクの未参照回収
+    ost_dir_arg = getattr(args, "ost_dir", None)
+    ost_dir: Optional[Path] = Path(ost_dir_arg).expanduser() if ost_dir_arg else None
+    if ost_dir is None:
+        from dfs import svc as svc_mod
+
+        svc_rec = svc_mod.ServiceStore().services.get(remote_name)
+        if svc_rec is not None:
+            cand = Path(svc_rec.ost_dir)
+            if cand.is_dir():
+                ost_dir = cand
+
+    if ost_dir is None or not ost_dir.is_dir():
+        print("[dfscli] gc: ローカル OST ディレクトリが見つからないため、チャンク GC はスキップしました")
+        return 0
+
+    reg_client = _cm.cli_mod.RemoteRegistryClient(remote.registry_urls())
+    hist = reg_client.history(node.sub_path, limit=keep_last)
+    kept_versions = [int(item["version"]) for item in hist if isinstance(item, dict) and "version" in item]
+    if not kept_versions:
+        head = node.l4.sync_head(node.registry)
+        if head is not None:
+            kept_versions = [int(head["payload"]["version"])]
+
+    referenced_wids: set[str] = set()
+    with node.read_ost.session():
+        for ver in kept_versions:
+            try:
+                h_env, _d, _l = node.l4.resolve_verified(node.registry, version=ver)
+            except Exception:
+                continue
+            if h_env is None:
+                continue
+            p = h_env["payload"]
+            referenced_wids.add(str(p["root_wire_id"]))
+            root_store = getattr(node, "root_store", None) or getattr(node.read_builder, "root_store", None)
+            rows = node.read_builder.list_tree(
+                p["root_plain_id"], p["root_wire_id"], root_store=root_store
+            )
+            for row in rows:
+                if row.get("wire_id"):
+                    referenced_wids.add(str(row["wire_id"]))
+                for chunk in row.get("chunks") or []:
+                    if chunk.get("wire_id"):
+                        referenced_wids.add(str(chunk["wire_id"]))
+
+    freed_chunks = 0
+    freed_bytes = 0
+    for entry in sorted(ost_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        stem = entry.stem
+        if len(stem) != 64 or any(c not in "0123456789abcdefABCDEF" for c in stem):
+            continue
+        if stem.lower() in referenced_wids:
+            continue
+        size = entry.stat().st_size
+        if not dry_run:
+            entry.unlink(missing_ok=True)
+        freed_chunks += 1
+        freed_bytes += size
+
+    tag = "gc (dry-run)" if dry_run else "gc OK"
+    print(
+        f"[dfscli] {tag} | keep_versions={len(kept_versions)} "
+        f"| freed={freed_chunks} chunks ({freed_bytes} B) from {ost_dir}"
+    )
+    return 0
+
+
+def cmd_revoke(args: argparse.Namespace) -> int:
+    """配布済みの一時ライター鍵・サブパス委譲を新エポックの即時期限切れ委譲で失効させる。"""
+    import tempfile as _tf
+    from dfs.crypto import CryptoError, generate_ed25519_keypair
+    from dfs.l1_delegation import create_delegation_envelope
+
+    store = _cm.RemoteStore()
+    remote = store.get(args.remote.rstrip(":"))
+    share_path = remote.path or (_cm.resolve_path(remote) if remote.key else "")
+    raw_write = str(args.write_path).strip()
+    if raw_write.startswith("/"):
+        norm_write_path = _cm._normalize_path_arg(raw_write)
+    else:
+        if not share_path:
+            raise _cm.UsageError("相対 --write-path を使うにはリモートのサブツリーパスが必要です")
+        norm_write_path = _cm._normalize_path_arg(
+            f"{share_path.rstrip('/')}/{raw_write.lstrip('/')}"
+        )
+
+    root_key_arg = getattr(args, "root_key", None) or remote.key
+    if not root_key_arg:
+        raise _cm.UsageError("失効委譲の署名には --root-key（またはリモートの --key）が必要です")
+    root_key_path = Path(root_key_arg).expanduser()
+    if not root_key_path.is_file():
+        raise _cm.UsageError(f"--root-key が見つかりません: {root_key_path}")
+
+    parent_path = norm_write_path.rsplit("/", 1)[0] or "/"
+    reg_client = _cm.cli_mod.RemoteRegistryClient(remote.registry_urls())
+    existing_row = next(
+        (r for r in reg_client.list_paths().get("paths", []) if r.get("path") == norm_write_path),
+        None,
+    )
+    curr_epoch = int(existing_row.get("epoch") or 0) if existing_row else 0
+    curr_head_ver = int(existing_row.get("head_version") or 0) if existing_row else 0
+    new_epoch = curr_epoch + 1
+
+    with _tf.TemporaryDirectory(prefix="dfs_revoke_") as tmpdir:
+        eph_key = Path(tmpdir) / "revoked_ed25519"
+        try:
+            generate_ed25519_keypair(eph_key, comment=f"dfs-revoked@{norm_write_path}")
+        except CryptoError as e:
+            raise _cm.UsageError(f"失効用一時鍵の生成に失敗しました: {e}") from e
+        eph_pub_text = Path(f"{eph_key}.pub").read_text(encoding="utf-8").strip()
+
+    now = int(time.time())
+    del_env = create_delegation_envelope(
+        parent_priv_key=root_key_path,
+        parent=parent_path,
+        path=norm_write_path,
+        writer_pubkey=eph_pub_text,
+        epoch=new_epoch,
+        base_version=curr_head_ver,
+        issued_at=now - 5,
+        expires_at=now + 1,
+    )
+    reg_client.register_delegation(del_env, now=now)
+    print(f"[dfscli] revoke OK | {norm_write_path} -> epoch={new_epoch} (即時期限切れ・旧鍵失効)")
+    return 0
+
+
+def cmd_rotate(args: argparse.Namespace) -> int:
+    """リモートの tree_secret（および任意でライター鍵）をローテーションし再暗号化 push する。"""
+    import dataclasses as _dc
+    import secrets as _secrets
+    from dfs.crypto import CryptoError, generate_ed25519_keypair
+    from dfs.l1_delegation import create_delegation_envelope
+
+    store = _cm.RemoteStore()
+    remote = store.get(args.remote.rstrip(":"))
+    _cm._require_writable(remote)
+
+    node = _cm.open_remote(remote, create=True)
+    try:
+        _cm.refresh_cache(node)
+    except Exception:
+        pass
+
+    new_secret = getattr(args, "new_secret", None) or _secrets.token_urlsafe(24)
+    new_key_path = remote.key
+    new_epoch = int(remote.epoch)
+
+    if getattr(args, "rotate_key", False):
+        root_key_arg = getattr(args, "root_key", None)
+        if not root_key_arg:
+            raise _cm.UsageError("--rotate-key を使うときは親/root 署名用の --root-key が必要です")
+        root_key_path = Path(root_key_arg).expanduser()
+        if not root_key_path.is_file():
+            raise _cm.UsageError(f"--root-key が見つかりません: {root_key_path}")
+
+        share_path = remote.path or _cm.resolve_path(remote)
+        parent_path = share_path.rsplit("/", 1)[0] or "/"
+        reg_client = _cm.cli_mod.RemoteRegistryClient(remote.registry_urls())
+        existing_row = next(
+            (r for r in reg_client.list_paths().get("paths", []) if r.get("path") == share_path),
+            None,
+        )
+        curr_epoch = int(existing_row.get("epoch") or remote.epoch) if existing_row else int(remote.epoch)
+        curr_head_ver = int(existing_row.get("head_version") or 0) if existing_row else 0
+        new_epoch = curr_epoch + 1
+
+        key_dir = (config_dir() / "keys").resolve()
+        _cm.ensure_private_dir(key_dir)
+        rotated_key = key_dir / f"{remote.name}_ed25519_e{new_epoch}"
+        try:
+            generate_ed25519_keypair(rotated_key, comment=f"dfs-rotated@{share_path}")
+        except CryptoError as e:
+            raise _cm.UsageError(f"新しいライター鍵の生成に失敗しました: {e}") from e
+        rotated_pub = Path(f"{rotated_key}.pub").read_text(encoding="utf-8").strip()
+
+        now = int(time.time())
+        ttl_days = max(1, int(getattr(args, "ttl_days", 30) or 30))
+        del_env = create_delegation_envelope(
+            parent_priv_key=root_key_path,
+            parent=parent_path,
+            path=share_path,
+            writer_pubkey=rotated_pub,
+            epoch=new_epoch,
+            base_version=curr_head_ver,
+            issued_at=now - 5,
+            expires_at=now + ttl_days * 86400,
+        )
+        reg_client.register_delegation(del_env, now=now)
+        new_key_path = str(rotated_key)
+
+    updated = _dc.replace(
+        remote,
+        secret=new_secret,
+        key=new_key_path,
+        epoch=new_epoch,
+    )
+    store.set(updated)
+
+    if not getattr(args, "no_repush", False):
+        new_node = _cm.open_remote(updated, create=True)
+        # 既存の作業ツリーを引き継いで新シークレットで再暗号化 push する
+        if node.clayfs.work_tree.exists():
+            new_node.clayfs.replace_work_tree(node.clayfs.work_tree)
+        log_env, sent = _cm._push(new_node, updated)
+        print(
+            f"[dfscli] rotate OK -> v{log_env['payload']['version']} "
+            f"| epoch={new_epoch} | sent={sent} B"
+        )
+    else:
+        print(f"[dfscli] rotate OK (no-repush) | epoch={new_epoch}")
+    return 0
+
+
 # ==========================================
 # 引数の組み立て
 # ==========================================

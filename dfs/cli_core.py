@@ -588,9 +588,12 @@ class PathFilter:
             return path == prefix or path.startswith(prefix + "/")
         if fnmatchcase(path, pattern):
             return True
+        # パターンに '/' が含まれない場合は任意の階層のベース名にもマッチさせる（.dfsignore 互換）
+        if "/" not in pattern and fnmatchcase(path.rsplit("/", 1)[-1], pattern):
+            return True
         # ワイルドカード無しの ``docs`` は、そのディレクトリ配下も対象にする。
         if not any(ch in pattern for ch in "*?["):
-            return path.startswith(pattern + "/")
+            return path.startswith(pattern + "/") or f"/{pattern}/" in f"/{path}"
         return False
 
     def allows(self, path: str) -> bool:
@@ -602,10 +605,27 @@ class PathFilter:
         return True
 
 
-def _path_filter(args: argparse.Namespace) -> PathFilter:
+def load_dfsignore(root: Path) -> List[str]:
+    """``root/.dfsignore`` が存在すれば除外パターン一覧を読み込む（コメント・空行は除外）。"""
+    ignore_file = Path(root) / ".dfsignore"
+    if not ignore_file.is_file():
+        return []
+    patterns: List[str] = []
+    for raw_line in ignore_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        patterns.append(line)
+    return patterns
+
+
+def _path_filter(args: argparse.Namespace, src_root: Optional[Path] = None) -> PathFilter:
+    excludes = list(getattr(args, "exclude", None) or [])
+    if src_root is not None and not getattr(args, "no_ignore", False):
+        excludes.extend(load_dfsignore(src_root))
     return PathFilter(
         includes=getattr(args, "include", None),
-        excludes=getattr(args, "exclude", None),
+        excludes=excludes,
     )
 
 
